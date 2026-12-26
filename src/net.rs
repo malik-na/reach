@@ -12,7 +12,7 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,9 @@ struct Inner {
     /// When each machine was last dialed, and why that failed.
     dialed: Mutex<HashMap<String, Instant>>,
     dial_errors: Mutex<HashMap<String, String>>,
+    unconnected_since: Mutex<HashMap<String, Instant>>,
+    /// Has the dial loop look right away.
+    wake: Sender<()>,
     generation: AtomicU64,
 }
 
@@ -67,6 +70,7 @@ pub struct Net {
 impl Net {
     pub fn start(config: Config, events: EventTx, carrier: impl Carrier + 'static) -> io::Result<Net> {
         let listener = carrier.listen()?;
+        let (wake, woken) = mpsc::channel();
         let inner = Arc::new(Inner {
             config: Mutex::new(config),
             events,
@@ -75,25 +79,35 @@ impl Net {
             dialing: Mutex::default(),
             dialed: Mutex::default(),
             dial_errors: Mutex::default(),
+            unconnected_since: Mutex::default(),
+            wake,
             generation: AtomicU64::new(0),
         });
         let accepting = inner.clone();
         thread::spawn(move || accept_loop(accepting, listener));
         let dialing = inner.clone();
-        thread::spawn(move || dial_loop(dialing));
+        thread::spawn(move || dial_loop(dialing, woken));
         Ok(Net { inner })
     }
 
     /// Switch to a new config: a new arrangement, or a change to the Circle. Machines
     /// that are out of the Circle are cut off, since their connection would live on.
-    pub fn set_config(&self, config: Config) {
+    ///
+    /// `here` means it was changed on this machine. The machines that are new in the row
+    /// don't know that yet, so this one connects without giving them a head start.
+    pub fn set_config(&self, config: Config, here: bool) {
         for (key, link) in self.inner.links.lock().unwrap().iter() {
             if !config.in_circle(key) {
                 info!("{} is out of the Circle", config.name(key));
                 let _ = link.stream.shutdown(Shutdown::Both);
             }
         }
-        *self.inner.config.lock().unwrap() = config;
+        let old = std::mem::replace(&mut *self.inner.config.lock().unwrap(), config.clone());
+        if here && let Some(waited) = Instant::now().checked_sub(HEAD_START) {
+            let new = config.peers().filter(|p| !old.peers().any(|o| o == *p));
+            self.inner.unconnected_since.lock().unwrap().extend(new.map(|p| (p.to_string(), waited)));
+        }
+        let _ = self.inner.wake.send(());
     }
 
     /// Queue `msg` for `to`. Returns false if that machine isn't connected, or stopped reading,
@@ -149,8 +163,7 @@ impl Inner {
 /// connected. The machine whose key sorts first dials right away; the other
 /// gives it a head start, and only dials when it doesn't (because it has no
 /// arrangement yet, say), so a pair rarely ends up with two connections.
-fn dial_loop(inner: Arc<Inner>) {
-    let mut unconnected_since: HashMap<String, Instant> = HashMap::new();
+fn dial_loop(inner: Arc<Inner>, woken: Receiver<()>) {
     loop {
         let (me, peers) = {
             let config = inner.config.lock().unwrap();
@@ -158,6 +171,7 @@ fn dial_loop(inner: Arc<Inner>) {
         };
         let now = Instant::now();
         let connected: HashSet<String> = inner.links.lock().unwrap().keys().cloned().collect();
+        let mut unconnected_since = inner.unconnected_since.lock().unwrap();
         unconnected_since.retain(|p, _| peers.contains(p) && !connected.contains(p));
         for peer in peers {
             if connected.contains(&peer) {
@@ -193,7 +207,8 @@ fn dial_loop(inner: Arc<Inner>) {
                 }
             });
         }
-        thread::sleep(DIAL_CHECK_EVERY);
+        drop(unconnected_since);
+        let _ = woken.recv_timeout(DIAL_CHECK_EVERY);
     }
 }
 
@@ -449,7 +464,7 @@ mod tests {
         assert_eq!(a.connected(), ["key-b"]);
 
         // Taking b out of a's Circle cuts it off, even mid-connection.
-        a.set_config(Config::new(Arrangement::default(), ring("a", &["c"])));
+        a.set_config(Config::new(Arrangement::default(), ring("a", &["c"])), true);
         wait_for(&rx_a, |e| matches!(e, Event::PeerDown(n) if n == "key-b"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -465,6 +480,18 @@ mod tests {
         assert!(b.send("key-a", Msg::Arrangement { stamp: 5, screens: vec![] }));
         let got = wait_for(&rx_a, |e| matches!(e, Event::Net(..)));
         assert!(matches!(got, Event::Net(from, Msg::Arrangement { stamp: 5, .. }) if from == "key-b"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_machine_added_here_connects_right_away() {
+        let dir = dir("added");
+        let (_a, _rx_a) = start(&dir, "a", &["b"], &[]);
+        let (b, rx_b) = start(&dir, "b", &["a"], &[]);
+        let added = Instant::now();
+        b.set_config(Config::new(Arrangement::new(vec!["key-a".into(), "key-b".into()]), ring("b", &["a"])), true);
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+        assert!(added.elapsed() < DIAL_CHECK_EVERY, "it took {:?}", added.elapsed());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

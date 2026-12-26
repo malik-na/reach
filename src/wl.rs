@@ -554,7 +554,7 @@ impl App {
         if !save(&config.arrangement, Save::IfNewer) {
             self.retry_save();
         }
-        self.apply_config(config, now);
+        self.apply_config(config, false, now);
     }
 
     /// The config file or the Circle changed: take them in, but never go back to an
@@ -575,7 +575,7 @@ impl App {
                 self.retry_save();
             }
         }
-        self.apply_config(config, now);
+        self.apply_config(config, true, now);
     }
 
     /// Reload (and with it, save again) after a while: a failed save leaves the
@@ -589,11 +589,11 @@ impl App {
     }
 
     /// Switch to `config`, telling every connected machine if the arrangement changed.
-    fn apply_config(&mut self, config: Config, now: Instant) {
+    fn apply_config(&mut self, config: Config, here: bool, now: Instant) {
         self.status_dirty = true;
         let changed = config.arrangement != self.config.arrangement || config.layout != self.config.layout;
         if let Some(net) = &self.net {
-            net.set_config(config.clone());
+            net.set_config(config.clone(), here);
         }
         self.config = config;
         if !changed {
