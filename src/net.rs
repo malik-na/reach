@@ -1,0 +1,412 @@
+//! One connection per pair of machines, carried by Circle (see `ring`), which
+//! encrypts it and has already shown that both ends belong to the same person.
+//!
+//! Each machine dials the others in its arrangement, and accepts any machine in
+//! its Circle. That lets a machine without an arrangement yet be handed one.
+//!
+//! If a pair ends up with two connections, both keep the one dialed by the
+//! machine whose key sorts first, so they agree without talking about it.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+use crate::events::{Event, EventTx};
+use crate::proto::{Msg, VERSION, read_msg, write_msg};
+use crate::ring::{Carrier, Tunnel};
+use crate::{debug, info};
+
+const PING_EVERY: Duration = Duration::from_secs(5);
+const DEAD_AFTER: Duration = Duration::from_secs(20);
+const DIAL_CHECK_EVERY: Duration = Duration::from_secs(2);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Logging in to the other machine takes a few round trips before Reach answers.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const HEAD_START: Duration = Duration::from_secs(6);
+
+struct Link {
+    generation: u64,
+    tx: Sender<Msg>,
+    /// Dialed by the machine whose key sorts first.
+    canonical: bool,
+    stream: UnixStream,
+}
+
+struct Inner {
+    config: Mutex<Config>,
+    events: EventTx,
+    carrier: Box<dyn Carrier>,
+    links: Mutex<HashMap<String, Link>>,
+    dialing: Mutex<HashSet<String>>,
+    /// When each machine was last dialed, and why that failed.
+    dialed: Mutex<HashMap<String, Instant>>,
+    dial_errors: Mutex<HashMap<String, String>>,
+    generation: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct Net {
+    inner: Arc<Inner>,
+}
+
+impl Net {
+    pub fn start(config: Config, events: EventTx, carrier: impl Carrier + 'static) -> io::Result<Net> {
+        let listener = carrier.listen()?;
+        let inner = Arc::new(Inner {
+            config: Mutex::new(config),
+            events,
+            carrier: Box::new(carrier),
+            links: Mutex::default(),
+            dialing: Mutex::default(),
+            dialed: Mutex::default(),
+            dial_errors: Mutex::default(),
+            generation: AtomicU64::new(0),
+        });
+        let accepting = inner.clone();
+        thread::spawn(move || accept_loop(accepting, listener));
+        let dialing = inner.clone();
+        thread::spawn(move || dial_loop(dialing));
+        Ok(Net { inner })
+    }
+
+    /// Switch to a new config: a new arrangement, or a change to the Circle. Machines
+    /// that are out of the Circle are cut off, since their connection would live on.
+    pub fn set_config(&self, config: Config) {
+        for (key, link) in self.inner.links.lock().unwrap().iter() {
+            if !config.in_circle(key) {
+                info!("{} is out of the Circle", config.name(key));
+                let _ = link.stream.shutdown(Shutdown::Both);
+            }
+        }
+        *self.inner.config.lock().unwrap() = config;
+    }
+
+    /// Queue `msg` for `to`. Returns false if that machine isn't connected.
+    pub fn send(&self, to: &str, msg: Msg) -> bool {
+        let links = self.inner.links.lock().unwrap();
+        links.get(to).is_some_and(|l| l.tx.send(msg).is_ok())
+    }
+
+    /// The machines connected right now, in or out of the arrangement.
+    pub fn connected(&self) -> Vec<String> {
+        self.inner.links.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+impl Inner {
+    fn name(&self, key: &str) -> String {
+        self.config.lock().unwrap().name(key)
+    }
+}
+
+/// Every couple of seconds, dial each machine in the arrangement that isn't
+/// connected. The machine whose key sorts first dials right away; the other
+/// gives it a head start, and only dials when it doesn't (because it has no
+/// arrangement yet, say), so a pair rarely ends up with two connections.
+fn dial_loop(inner: Arc<Inner>) {
+    let mut unconnected_since: HashMap<String, Instant> = HashMap::new();
+    loop {
+        let (me, peers) = {
+            let config = inner.config.lock().unwrap();
+            (config.layout.me.clone(), config.peers().map(str::to_string).collect::<Vec<_>>())
+        };
+        let now = Instant::now();
+        let connected: HashSet<String> = inner.links.lock().unwrap().keys().cloned().collect();
+        unconnected_since.retain(|p, _| peers.contains(p) && !connected.contains(p));
+        for peer in peers {
+            if connected.contains(&peer) {
+                continue;
+            }
+            let since = *unconnected_since.entry(peer.clone()).or_insert(now);
+            if me > peer && now.duration_since(since) < HEAD_START {
+                continue;
+            }
+            let retry_every = inner.carrier.retry_every();
+            if inner.dialed.lock().unwrap().get(&peer).is_some_and(|at| at.elapsed() < retry_every) {
+                continue;
+            }
+            if !inner.dialing.lock().unwrap().insert(peer.clone()) {
+                continue;
+            }
+            inner.dialed.lock().unwrap().insert(peer.clone(), now);
+            let inner = inner.clone();
+            thread::spawn(move || {
+                let dialed = dial(&inner, &peer);
+                inner.dialing.lock().unwrap().remove(&peer);
+                match dialed {
+                    Ok(stream) => {
+                        inner.dial_errors.lock().unwrap().remove(&peer);
+                        run_session(&inner, &peer, stream, true);
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if inner.dial_errors.lock().unwrap().insert(peer.clone(), e.clone()).as_ref() != Some(&e) {
+                            info!("can't reach {}: {e} (will keep trying)", inner.name(&peer));
+                        }
+                    }
+                }
+            });
+        }
+        thread::sleep(DIAL_CHECK_EVERY);
+    }
+}
+
+fn dial(inner: &Inner, peer: &str) -> io::Result<UnixStream> {
+    let me = inner.config.lock().unwrap().layout.me.clone();
+    let machine = inner.carrier.ring().and_then(|r| r.find(peer).cloned());
+    let machine = machine.ok_or_else(|| io::Error::other("it isn't in this machine's Circle"))?;
+    let mut tunnel: Tunnel = inner.carrier.connect(&machine.name)?;
+    let hello = tunnel
+        .stream
+        .set_read_timeout(Some(DIAL_TIMEOUT))
+        .and_then(|_| write_msg(&mut tunnel.stream, &Msg::Hello { version: VERSION, key: me }))
+        .and_then(|_| read_msg(&mut tunnel.stream));
+    match hello {
+        Ok(Msg::Hello { version: VERSION, key }) if key == peer => Ok(tunnel.keep()),
+        Ok(Msg::Hello { version: VERSION, .. }) => Err(tunnel.fail(io::Error::other("another machine answered"))),
+        Ok(Msg::Hello { version, .. }) => {
+            Err(tunnel.fail(io::Error::other(format!("it speaks protocol v{version}, this machine v{VERSION}"))))
+        }
+        Ok(_) => Err(tunnel.fail(io::Error::other("unexpected handshake"))),
+        Err(e) => Err(tunnel.fail(e)),
+    }
+}
+
+fn accept_loop(inner: Arc<Inner>, listener: UnixListener) {
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let inner = inner.clone();
+        thread::spawn(move || match accept(&inner, stream) {
+            Ok((peer, stream)) => run_session(&inner, &peer, stream, false),
+            // `reach check` connects and hangs up without a word; that's not worth a log line.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => debug!("a machine hung up before saying hello"),
+            Err(e) => info!("refused a connection: {e}"),
+        });
+    }
+}
+
+/// Circle has already shown that the caller may act as this user, so it only has
+/// to say which of the machines it is.
+fn accept(inner: &Inner, mut stream: UnixStream) -> io::Result<(String, UnixStream)> {
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    let Msg::Hello { version, key } = read_msg(&mut stream)? else {
+        return Err(io::Error::other("unexpected handshake"));
+    };
+    let Some(machine) = inner.carrier.ring().and_then(|r| r.find(&key).cloned()) else {
+        return Err(io::Error::other("the caller isn't in this machine's Circle"));
+    };
+    if version != VERSION {
+        return Err(io::Error::other(format!("{} speaks protocol v{version}, this machine v{VERSION}", machine.name)));
+    }
+    let me = inner.config.lock().unwrap().layout.me.clone();
+    write_msg(&mut stream, &Msg::Hello { version: VERSION, key: me })?;
+    Ok((key, stream))
+}
+
+fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
+    let _ = stream.set_read_timeout(Some(DEAD_AFTER));
+    let (Ok(write_half), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else { return };
+
+    let canonical = (inner.config.lock().unwrap().layout.me.as_str() < peer) == dialed;
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let generation = inner.generation.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut links = inner.links.lock().unwrap();
+        let replacing = match links.get(peer) {
+            Some(old) if old.canonical && !canonical => {
+                debug!("dropping a second connection with {}", inner.name(peer));
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            Some(old) => {
+                let _ = old.stream.shutdown(Shutdown::Both);
+                true
+            }
+            None => false,
+        };
+        links.insert(peer.to_string(), Link { generation, tx, canonical, stream: handle });
+        if replacing {
+            // Whatever was queued on the old connection is gone, a key release or
+            // a `Leave` maybe, so treat it as a drop and a reconnect: that hands
+            // input back and lets go of anything held, on both sides.
+            debug!("replaced the connection with {}", inner.name(peer));
+            inner.events.send(Event::PeerDown(peer.to_string()));
+        } else {
+            info!("connected to {}", inner.name(peer));
+        }
+        inner.events.send(Event::PeerUp(peer.to_string()));
+    }
+
+    thread::spawn(move || {
+        let mut w = BufWriter::new(&write_half);
+        loop {
+            let msg = match rx.recv_timeout(PING_EVERY) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => Msg::Ping,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            // Batch whatever else is already queued into the same write.
+            let mut result = write_msg(&mut w, &msg);
+            while result.is_ok()
+                && let Ok(more) = rx.try_recv()
+            {
+                result = write_msg(&mut w, &more);
+            }
+            if result.and_then(|_| w.flush()).is_err() {
+                break;
+            }
+        }
+        let _ = write_half.shutdown(Shutdown::Both);
+    });
+
+    let mut reader = BufReader::new(&stream);
+    let reason = loop {
+        match read_msg(&mut reader) {
+            Ok(Msg::Ping) => {}
+            Ok(msg) => inner.events.send(Event::Net(peer.to_string(), msg)),
+            Err(e) => break e,
+        }
+    };
+    let _ = stream.shutdown(Shutdown::Both);
+
+    let mut links = inner.links.lock().unwrap();
+    if links.get(peer).is_some_and(|l| l.generation == generation) {
+        links.remove(peer);
+        drop(links);
+        info!("lost {}: {reason}", inner.name(peer));
+        inner.events.send(Event::PeerDown(peer.to_string()));
+    } else {
+        debug!("replaced connection to {} closed: {reason}", inner.name(peer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Arrangement;
+    use crate::events;
+    use crate::ring::{self, Ring};
+    use std::path::PathBuf;
+
+    /// Machines on one computer, connected straight to each other's sockets.
+    struct Wire {
+        dir: PathBuf,
+        me: &'static str,
+        others: &'static [&'static str],
+    }
+
+    impl Carrier for Wire {
+        fn ring(&self) -> Option<Ring> {
+            ring(self.me, self.others)
+        }
+        fn listen(&self) -> io::Result<UnixListener> {
+            UnixListener::bind(self.dir.join(self.me))
+        }
+        fn connect(&self, machine: &str) -> io::Result<Tunnel> {
+            Ok(Tunnel::direct(UnixStream::connect(self.dir.join(machine))?))
+        }
+        fn retry_every(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// A Circle where each machine's key is `key-` and its name.
+    fn ring(me: &str, others: &[&str]) -> Option<Ring> {
+        let peers: Vec<String> = others.iter().map(|o| format!(r#""{o}": {{"host_key": "key-{o}"}}"#)).collect();
+        let peers = peers.join(",");
+        ring::parse(&format!(r#"{{"self": {{"name": "{me}", "host_key": "key-{me}"}}, "peers": {{{peers}}}}}"#))
+    }
+
+    fn dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reach-net-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn start(dir: &std::path::Path, me: &'static str, others: &'static [&'static str], screens: &[&str]) -> (Net, events::EventRx) {
+        let (tx, rx) = events::channel().unwrap();
+        let screens = screens.iter().map(|s| format!("key-{s}")).collect();
+        let config = Config::new(Arrangement::new(screens), ring(me, others));
+        (Net::start(config, tx, Wire { dir: dir.to_path_buf(), me, others }).unwrap(), rx)
+    }
+
+    fn wait_for(rx: &events::EventRx, want: impl Fn(&Event) -> bool) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = rx.rx.recv_timeout(left).expect("timed out waiting for event");
+            if want(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn two_machines_connect_and_exchange_messages() {
+        let dir = dir("pair");
+        let (b, rx_b) = start(&dir, "b", &["a"], &["a", "b"]);
+        let (a, rx_a) = start(&dir, "a", &["b"], &["a", "b"]);
+
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+
+        assert!(a.send("key-b", Msg::Motion { dx: 1.0, dy: 2.0 }));
+        let entries = vec![("text/plain;charset=utf-8".to_string(), vec![b'x'; 3 << 20])];
+        assert!(b.send("key-a", Msg::Clipboard { origin: "b".into(), seq: 1, entries: entries.clone() }));
+
+        let got = wait_for(&rx_b, |e| matches!(e, Event::Net(..)));
+        assert!(matches!(got, Event::Net(from, Msg::Motion { dx: 1.0, dy: 2.0 }) if from == "key-a"));
+        let got = wait_for(&rx_a, |e| matches!(e, Event::Net(..)));
+        assert!(matches!(got, Event::Net(from, Msg::Clipboard { entries: e, .. }) if from == "key-b" && e == entries));
+        assert!(!a.send("nobody", Msg::Frame));
+        assert_eq!(a.connected(), ["key-b"]);
+
+        // Taking b out of a's Circle cuts it off, even mid-connection.
+        a.set_config(Config::new(Arrangement::default(), ring("a", &["c"])));
+        wait_for(&rx_a, |e| matches!(e, Event::PeerDown(n) if n == "key-b"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_later_key_dials_when_only_it_knows_the_arrangement() {
+        let dir = dir("later");
+        let (_a, rx_a) = start(&dir, "a", &["b"], &[]);
+        let (b, rx_b) = start(&dir, "b", &["a"], &["a", "b"]);
+
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
+        assert!(b.send("key-a", Msg::Arrangement { stamp: 5, screens: vec![] }));
+        let got = wait_for(&rx_a, |e| matches!(e, Event::Net(..)));
+        assert!(matches!(got, Event::Net(from, Msg::Arrangement { stamp: 5, .. }) if from == "key-b"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lets_in_only_machines_in_its_circle() {
+        let dir = dir("strangers");
+        // "old" is still in the row, but has been taken out of the Circle.
+        let (_net, _rx) = start(&dir, "desk", &["laptop"], &["desk", "old"]);
+        let say_hello = |key: &str, version| {
+            let mut stream = UnixStream::connect(dir.join("desk")).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write_msg(&mut stream, &Msg::Hello { version, key: key.into() }).unwrap();
+            read_msg(&mut stream)
+        };
+        assert!(matches!(say_hello("key-laptop", VERSION).unwrap(), Msg::Hello { key, .. } if key == "key-desk"));
+        for (key, version) in [("stranger", VERSION), ("old", VERSION), ("key-desk", VERSION), ("key-laptop", VERSION + 1)] {
+            assert!(say_hello(key, version).is_err(), "{key} v{version} got a hello back");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

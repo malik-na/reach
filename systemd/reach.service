@@ -1,0 +1,15 @@
+[Unit]
+Description=Reach: one keyboard and mouse across Omarchy machines
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/reach
+Restart=on-failure
+RestartSec=3
+# 78 = config problem: don't restart-loop, wait for a fix and a manual restart.
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=graphical-session.target
