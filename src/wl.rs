@@ -306,20 +306,21 @@ pub fn run(config: Config) -> Result<(), String> {
         if app.edges_dirty {
             app.rebuild_edges();
         }
-        match app.conn.flush() {
-            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+        // What Hyprland isn't ready to take can be a key release, so wait to send that too.
+        let wanted = match app.conn.flush() {
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => PollFlags::IN | PollFlags::OUT,
             Err(e) => return Err(format!("Wayland: {e}")),
-            Ok(()) => {}
-        }
+            Ok(()) => PollFlags::IN,
+        };
         let Some(guard) = queue.prepare_read() else { continue };
         let wayland_ready = {
             let wl_fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(&rx.wake, PollFlags::IN)];
+            let mut fds = [PollFd::new(&wl_fd, wanted), PollFd::new(&rx.wake, PollFlags::IN)];
             match poll(&mut fds, None) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(format!("poll: {e}")),
             }
-            !fds[0].revents().is_empty()
+            !fds[0].revents().difference(PollFlags::OUT).is_empty()
         };
         rx.drain_wake();
         if wayland_ready {
@@ -402,7 +403,7 @@ pub fn check(config: &Config) -> Result<(), String> {
             offer.receive(offered.clone(), write.as_fd());
             drop(write);
             app.conn.flush().map_err(|e| format!("Wayland: {e}"))?;
-            match clip::read_pipe(read, clip::MAX_BYTES, clip::READ_TIMEOUT) {
+            match clip::read_pipe(read, clip::MAX_BYTES, Instant::now() + clip::READ_TIMEOUT) {
                 Ok(data) => println!("  would carry {offered} as {send_as}: {} bytes", data.len()),
                 Err(e) => println!("  couldn't read {offered}: {e}"),
             }
@@ -456,12 +457,17 @@ impl App {
             }
             Event::Net(from, msg) => self.on_message(&from, msg, now),
             Event::ClipboardRead { to, tag, entries } => {
-                let bytes: usize = entries.iter().map(|(_, d)| d.len()).sum();
-                debug!("sending clipboard ({bytes} bytes) to {}", self.config.name(&to));
-                self.send(&to, Msg::Clipboard { origin: tag.origin, seq: tag.seq, entries });
+                // Something else can have been copied while this was read.
+                if self.clip_tag.as_ref() == Some(&tag) {
+                    self.send_clipboard(&to, tag, entries);
+                }
             }
             Event::Monitors => self.edges_dirty = true,
-            Event::Circle(circle) => self.circle = circle,
+            Event::Circle(circle) => {
+                self.circle = circle;
+                // In case the watch on the file missed that a machine is out.
+                self.reload(now);
+            }
         }
     }
 
@@ -558,8 +564,9 @@ impl App {
         let mut config = match Config::load() {
             Ok(config) => config,
             Err(e) => {
-                info!("ignoring the changed config: {e}");
-                return;
+                // Who's in the Circle counts all the same.
+                info!("keeping the row as it is: {e}");
+                Config::new(self.config.arrangement.clone(), crate::ring::load())
             }
         };
         if self.config.arrangement.supersedes(&config.arrangement) {
@@ -592,8 +599,8 @@ impl App {
         if !changed {
             return;
         }
-        // Don't carry on controlling a machine under a row that no longer matches.
-        let actions = self.core.release(now);
+        // Don't carry on under a row that no longer matches.
+        let actions = self.core.reset(now);
         self.apply(actions);
         self.core.layout = self.config.layout.clone();
         self.edges_dirty = true;
@@ -608,7 +615,11 @@ impl App {
 
     fn apply(&mut self, actions: Vec<Action>) {
         for action in actions {
-            debug!("{action:?}");
+            match &action {
+                // Dictation makes up a keymap from what it types, so keep that out of the log.
+                Action::BeginControlled { keymap } => debug!("BeginControlled ({} bytes of keymap)", keymap.len()),
+                action => debug!("{action:?}"),
+            }
             match action {
                 Action::StartCapture => self.start_capture(),
                 Action::StopCapture => self.stop_capture(),
@@ -742,6 +753,24 @@ impl App {
         }
         self.held_local.clear();
         info!("input is back on {}", self.config.my_name());
+    }
+
+    /// Hand input back when the strip that has it goes away, like with its monitor.
+    fn lost_edge(&mut self, id: u64) {
+        self.edges_dirty = true;
+        if self.capture.as_ref().is_some_and(|c| c.edge == id) {
+            let actions = self.core.release(Instant::now());
+            self.apply(actions);
+        }
+    }
+
+    /// Something else here took the keyboard, like the lock screen. It gets the releases of
+    /// the keys that are down now, so let go of them over there.
+    fn lost_keyboard(&mut self) {
+        for key in std::mem::take(&mut self.held_local) {
+            self.forward(Msg::Key { key, pressed: false });
+        }
+        self.forward(Msg::Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 });
     }
 
     fn forward(&self, msg: Msg) {
@@ -885,8 +914,8 @@ impl App {
         if let Some((source, own_tag)) = &self.own
             && *own_tag == tag
         {
-            let entries = source.data::<Arc<SourceData>>().unwrap().entries.clone();
-            self.send(&to, Msg::Clipboard { origin: tag.origin, seq: tag.seq, entries });
+            let entries = source.data::<SourceData>().unwrap().entries.clone();
+            self.send_clipboard(&to, tag, entries);
             return;
         }
 
@@ -906,8 +935,9 @@ impl App {
         thread::spawn(move || {
             let mut entries = vec![];
             let mut total = 0;
+            let deadline = Instant::now() + clip::READ_TIMEOUT;
             for (mime, read) in pipes {
-                match clip::read_pipe(read, clip::MAX_BYTES - total, clip::READ_TIMEOUT) {
+                match clip::read_pipe(read, clip::MAX_BYTES - total, deadline) {
                     Ok(data) if !data.is_empty() => {
                         total += data.len();
                         entries.push((mime, data));
@@ -917,19 +947,30 @@ impl App {
                 }
             }
             if !entries.is_empty() {
-                events.send(Event::ClipboardRead { to, tag, entries });
+                events.send(Event::ClipboardRead { to, tag, entries: Arc::new(entries) });
             }
         });
     }
 
+    fn send_clipboard(&self, to: &str, tag: Tag, entries: Entries) {
+        let Some(net) = &self.net else { return };
+        let size = entries.iter().map(|(_, d)| d.len()).sum();
+        debug!("sending clipboard ({size} bytes) to {}", self.config.name(to));
+        net.send_clipboard(to, Msg::Clipboard { origin: tag.origin, seq: tag.seq, entries }, size);
+    }
+
     fn receive_clipboard(&mut self, from: &str, tag: Tag, entries: Entries) {
+        // A big one takes a while, and something newer from the same machine can overtake it.
+        if self.clip_tag.as_ref().is_some_and(|t| t.origin == tag.origin && t.seq > tag.seq) {
+            return;
+        }
         self.peer_tags.insert(from.to_string(), tag.clone());
-        if self.clip_tag.as_ref() == Some(&tag) {
+        if self.clip_tag.as_ref() == Some(&tag) || !clip::accept(&entries) {
             return;
         }
         let (Some(dc), Some(device)) = (&self.g.data_control, &self.device) else { return };
         let offers = clip::offers(&entries);
-        let source = dc.create_data_source(&self.qh, Arc::new(SourceData { entries }));
+        let source = dc.create_data_source(&self.qh, SourceData { entries });
         for mime in offers {
             source.offer(mime);
         }
@@ -1147,6 +1188,7 @@ impl Dispatch<WlKeyboard, ()> for App {
                     group,
                 });
             }
+            wl_keyboard::Event::Leave { .. } if state.core.controlling().is_some() => state.lost_keyboard(),
             _ => {}
         }
     }
@@ -1166,7 +1208,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, u64> for App {
                 layer.ack_configure(serial);
                 state.configure_edge(*id, width, height);
             }
-            zwlr_layer_surface_v1::Event::Closed => state.edges_dirty = true,
+            zwlr_layer_surface_v1::Event::Closed => state.lost_edge(*id),
             _ => {}
         }
     }
@@ -1212,20 +1254,18 @@ impl Dispatch<ZwlrDataControlOfferV1, OfferMimes> for App {
     }
 }
 
-impl Dispatch<ZwlrDataControlSourceV1, Arc<SourceData>> for App {
+impl Dispatch<ZwlrDataControlSourceV1, SourceData> for App {
     fn event(
         state: &mut Self,
         source: &ZwlrDataControlSourceV1,
         event: zwlr_data_control_source_v1::Event,
-        data: &Arc<SourceData>,
+        data: &SourceData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if let Some(bytes) = clip::lookup(&data.entries, &mime_type) {
-                    clip::write_pipe(fd, bytes.to_vec());
-                }
+                clip::write_pipe(fd, data.entries.clone(), mime_type);
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 if state.own.as_ref().is_some_and(|(s, _)| s == source) {

@@ -81,7 +81,10 @@ impl Config {
             }
             screens.push(key.to_string());
         }
-        let config = self.with_arrangement(Arrangement::new(screens));
+        // Past the row it replaces, which can come from a machine whose clock is ahead.
+        let mut arrangement = Arrangement::new(screens);
+        arrangement.stamp = arrangement.stamp.max(self.arrangement.stamp.saturating_add(1));
+        let config = self.with_arrangement(arrangement);
         if names.len() == 1 {
             return Err("a row needs at least two machines (or none, to turn it off)".into());
         }
@@ -166,7 +169,9 @@ pub fn save_arrangement(path: &Path, arrangement: &Arrangement, mode: Save) -> R
         .write(true)
         .open(path.with_extension("toml.lock"))
         .map_err(|e| fail(&e))?;
-    flock(&lock, FlockOperation::LockExclusive).map_err(|e| fail(&e))?;
+    // The daemon tries again later instead of waiting, since it has input to pass on.
+    let wait = if mode == Save::IfNewer { FlockOperation::NonBlockingLockExclusive } else { FlockOperation::LockExclusive };
+    flock(&lock, wait).map_err(|e| fail(&e))?;
 
     if mode == Save::IfNewer && !arrangement.supersedes(&read(path)?) {
         return Ok(false);

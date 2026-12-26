@@ -12,19 +12,27 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::events::{Event, EventTx};
-use crate::proto::{Msg, VERSION, read_msg, write_msg};
+use crate::proto::{Msg, VERSION, read_hello, read_msg, write_msg};
 use crate::ring::{Carrier, Tunnel};
 use crate::{debug, info};
 
 const PING_EVERY: Duration = Duration::from_secs(5);
 const DEAD_AFTER: Duration = Duration::from_secs(20);
+/// While one machine controls the other, since a key held when the connection dies
+/// stays down until that's noticed.
+const PING_CONTROLLED_EVERY: Duration = Duration::from_secs(1);
+const CONTROLLED_DEAD_AFTER: Duration = Duration::from_secs(5);
+/// A machine this many messages behind isn't reading any more: seconds of mouse movement.
+const MAX_QUEUED: usize = 10_000;
+/// How long a clipboard may go without getting any further.
+const CLIPBOARD_STALLED: Duration = Duration::from_secs(20);
 const DIAL_CHECK_EVERY: Duration = Duration::from_secs(2);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Logging in to the other machine takes a few round trips before Reach answers.
@@ -33,7 +41,7 @@ const HEAD_START: Duration = Duration::from_secs(6);
 
 struct Link {
     generation: u64,
-    tx: Sender<Msg>,
+    tx: SyncSender<Msg>,
     /// Dialed by the machine whose key sorts first.
     canonical: bool,
     stream: UnixStream,
@@ -88,10 +96,36 @@ impl Net {
         *self.inner.config.lock().unwrap() = config;
     }
 
-    /// Queue `msg` for `to`. Returns false if that machine isn't connected.
+    /// Queue `msg` for `to`. Returns false if that machine isn't connected, or stopped reading,
+    /// which ends the connection.
     pub fn send(&self, to: &str, msg: Msg) -> bool {
         let links = self.inner.links.lock().unwrap();
-        links.get(to).is_some_and(|l| l.tx.send(msg).is_ok())
+        let Some(link) = links.get(to) else { return false };
+        let queued = link.tx.try_send(msg).is_ok();
+        if !queued {
+            let _ = link.stream.shutdown(Shutdown::Both);
+        }
+        queued
+    }
+
+    /// Send a clipboard. A big one goes over a connection of its own, because everything
+    /// on this one waits its turn, and input can't.
+    pub fn send_clipboard(&self, to: &str, clipboard: Msg, size: usize) {
+        if size <= crate::clip::SMALL {
+            self.send(to, clipboard);
+            return;
+        }
+        let (inner, to) = (self.inner.clone(), to.to_string());
+        thread::spawn(move || {
+            let sent = dial(&inner, &to, true).and_then(|mut stream| {
+                stream.set_write_timeout(Some(CLIPBOARD_STALLED))?;
+                write_msg(&mut stream, &clipboard)?;
+                stream.shutdown(Shutdown::Write)
+            });
+            if let Err(e) = sent {
+                info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+            }
+        });
     }
 
     /// The machines connected right now, in or out of the arrangement.
@@ -103,6 +137,11 @@ impl Net {
 impl Inner {
     fn name(&self, key: &str) -> String {
         self.config.lock().unwrap().name(key)
+    }
+
+    /// Whether `key` is in the Circle right now, by its own file.
+    fn in_circle(&self, key: &str) -> bool {
+        self.carrier.ring().is_some_and(|r| r.find(key).is_some())
     }
 }
 
@@ -138,7 +177,7 @@ fn dial_loop(inner: Arc<Inner>) {
             inner.dialed.lock().unwrap().insert(peer.clone(), now);
             let inner = inner.clone();
             thread::spawn(move || {
-                let dialed = dial(&inner, &peer);
+                let dialed = dial(&inner, &peer, false);
                 inner.dialing.lock().unwrap().remove(&peer);
                 match dialed {
                     Ok(stream) => {
@@ -158,7 +197,7 @@ fn dial_loop(inner: Arc<Inner>) {
     }
 }
 
-fn dial(inner: &Inner, peer: &str) -> io::Result<UnixStream> {
+fn dial(inner: &Inner, peer: &str, clipboard: bool) -> io::Result<UnixStream> {
     let me = inner.config.lock().unwrap().layout.me.clone();
     let machine = inner.carrier.ring().and_then(|r| r.find(peer).cloned());
     let machine = machine.ok_or_else(|| io::Error::other("it isn't in this machine's Circle"))?;
@@ -166,10 +205,10 @@ fn dial(inner: &Inner, peer: &str) -> io::Result<UnixStream> {
     let hello = tunnel
         .stream
         .set_read_timeout(Some(DIAL_TIMEOUT))
-        .and_then(|_| write_msg(&mut tunnel.stream, &Msg::Hello { version: VERSION, key: me }))
-        .and_then(|_| read_msg(&mut tunnel.stream));
+        .and_then(|_| write_msg(&mut tunnel.stream, &Msg::Hello { version: VERSION, key: me, clipboard }))
+        .and_then(|_| read_hello(&mut tunnel.stream));
     match hello {
-        Ok(Msg::Hello { version: VERSION, key }) if key == peer => Ok(tunnel.keep()),
+        Ok(Msg::Hello { version: VERSION, key, .. }) if key == peer => Ok(tunnel.keep()),
         Ok(Msg::Hello { version: VERSION, .. }) => Err(tunnel.fail(io::Error::other("another machine answered"))),
         Ok(Msg::Hello { version, .. }) => {
             Err(tunnel.fail(io::Error::other(format!("it speaks protocol v{version}, this machine v{VERSION}"))))
@@ -187,7 +226,8 @@ fn accept_loop(inner: Arc<Inner>, listener: UnixListener) {
         };
         let inner = inner.clone();
         thread::spawn(move || match accept(&inner, stream) {
-            Ok((peer, stream)) => run_session(&inner, &peer, stream, false),
+            Ok((peer, stream, false)) => run_session(&inner, &peer, stream, false),
+            Ok((peer, stream, true)) => receive_clipboard(&inner, &peer, stream),
             // `reach check` connects and hangs up without a word; that's not worth a log line.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => debug!("a machine hung up before saying hello"),
             Err(e) => info!("refused a connection: {e}"),
@@ -196,10 +236,10 @@ fn accept_loop(inner: Arc<Inner>, listener: UnixListener) {
 }
 
 /// Circle has already shown that the caller may act as this user, so it only has
-/// to say which of the machines it is.
-fn accept(inner: &Inner, mut stream: UnixStream) -> io::Result<(String, UnixStream)> {
+/// to say which of the machines it is, and whether it only brings a clipboard.
+fn accept(inner: &Inner, mut stream: UnixStream) -> io::Result<(String, UnixStream, bool)> {
     stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
-    let Msg::Hello { version, key } = read_msg(&mut stream)? else {
+    let Msg::Hello { version, key, clipboard } = read_hello(&mut stream)? else {
         return Err(io::Error::other("unexpected handshake"));
     };
     let Some(machine) = inner.carrier.ring().and_then(|r| r.find(&key).cloned()) else {
@@ -209,8 +249,19 @@ fn accept(inner: &Inner, mut stream: UnixStream) -> io::Result<(String, UnixStre
         return Err(io::Error::other(format!("{} speaks protocol v{version}, this machine v{VERSION}", machine.name)));
     }
     let me = inner.config.lock().unwrap().layout.me.clone();
-    write_msg(&mut stream, &Msg::Hello { version: VERSION, key: me })?;
-    Ok((key, stream))
+    write_msg(&mut stream, &Msg::Hello { version: VERSION, key: me, clipboard })?;
+    Ok((key, stream, clipboard))
+}
+
+fn receive_clipboard(inner: &Inner, peer: &str, stream: UnixStream) {
+    let _ = stream.set_read_timeout(Some(CLIPBOARD_STALLED));
+    match read_msg(&mut BufReader::new(&stream)) {
+        // It can have been taken out of the Circle while this was on its way.
+        Ok(msg @ Msg::Clipboard { .. }) if inner.in_circle(peer) => inner.events.send(Event::Net(peer.to_string(), msg)),
+        Ok(_) => debug!("ignored something from {} that wasn't a clipboard", inner.name(peer)),
+        Err(e) => info!("lost a clipboard from {}: {e}", inner.name(peer)),
+    }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
@@ -218,10 +269,16 @@ fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
     let (Ok(write_half), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else { return };
 
     let canonical = (inner.config.lock().unwrap().layout.me.as_str() < peer) == dialed;
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let (tx, rx) = mpsc::sync_channel::<Msg>(MAX_QUEUED);
     let generation = inner.generation.fetch_add(1, Ordering::Relaxed);
     {
         let mut links = inner.links.lock().unwrap();
+        // It can have been taken out of the Circle while it was connecting. Whoever is
+        // taken out after this is among the links, for `set_config` to cut off.
+        if !inner.in_circle(peer) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
         let replacing = match links.get(peer) {
             Some(old) if old.canonical && !canonical => {
                 debug!("dropping a second connection with {}", inner.name(peer));
@@ -249,18 +306,27 @@ fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
 
     thread::spawn(move || {
         let mut w = BufWriter::new(&write_half);
+        let mut ping_every = PING_EVERY;
         loop {
-            let msg = match rx.recv_timeout(PING_EVERY) {
+            let msg = match rx.recv_timeout(ping_every) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => Msg::Ping,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             // Batch whatever else is already queued into the same write.
-            let mut result = write_msg(&mut w, &msg);
+            let mut write = |msg: Msg| {
+                match msg {
+                    Msg::Enter { .. } => ping_every = PING_CONTROLLED_EVERY,
+                    Msg::Leave { .. } => ping_every = PING_EVERY,
+                    _ => {}
+                }
+                write_msg(&mut w, &msg)
+            };
+            let mut result = write(msg);
             while result.is_ok()
                 && let Ok(more) = rx.try_recv()
             {
-                result = write_msg(&mut w, &more);
+                result = write(more);
             }
             if result.and_then(|_| w.flush()).is_err() {
                 break;
@@ -273,7 +339,18 @@ fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
     let reason = loop {
         match read_msg(&mut reader) {
             Ok(Msg::Ping) => {}
-            Ok(msg) => inner.events.send(Event::Net(peer.to_string(), msg)),
+            Ok(msg) => {
+                match msg {
+                    Msg::Enter { .. } => drop(stream.set_read_timeout(Some(CONTROLLED_DEAD_AFTER))),
+                    Msg::Leave { .. } => drop(stream.set_read_timeout(Some(DEAD_AFTER))),
+                    _ => {}
+                }
+                // Not once another connection took over, which starts with a clean slate.
+                let links = inner.links.lock().unwrap();
+                if links.get(peer).is_some_and(|l| l.generation == generation) {
+                    inner.events.send(Event::Net(peer.to_string(), msg));
+                }
+            }
             Err(e) => break e,
         }
     };
@@ -282,7 +359,6 @@ fn run_session(inner: &Inner, peer: &str, stream: UnixStream, dialed: bool) {
     let mut links = inner.links.lock().unwrap();
     if links.get(peer).is_some_and(|l| l.generation == generation) {
         links.remove(peer);
-        drop(links);
         info!("lost {}: {reason}", inner.name(peer));
         inner.events.send(Event::PeerDown(peer.to_string()));
     } else {
@@ -362,8 +438,8 @@ mod tests {
         wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
 
         assert!(a.send("key-b", Msg::Motion { dx: 1.0, dy: 2.0 }));
-        let entries = vec![("text/plain;charset=utf-8".to_string(), vec![b'x'; 3 << 20])];
-        assert!(b.send("key-a", Msg::Clipboard { origin: "b".into(), seq: 1, entries: entries.clone() }));
+        let entries = crate::proto::Entries::new(vec![("text/plain;charset=utf-8".to_string(), vec![b'x'; 3 << 20])]);
+        b.send_clipboard("key-a", Msg::Clipboard { origin: "b".into(), seq: 1, entries: entries.clone() }, 3 << 20);
 
         let got = wait_for(&rx_b, |e| matches!(e, Event::Net(..)));
         assert!(matches!(got, Event::Net(from, Msg::Motion { dx: 1.0, dy: 2.0 }) if from == "key-a"));
@@ -400,13 +476,26 @@ mod tests {
         let say_hello = |key: &str, version| {
             let mut stream = UnixStream::connect(dir.join("desk")).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            write_msg(&mut stream, &Msg::Hello { version, key: key.into() }).unwrap();
+            write_msg(&mut stream, &Msg::Hello { version, key: key.into(), clipboard: false }).unwrap();
             read_msg(&mut stream)
         };
         assert!(matches!(say_hello("key-laptop", VERSION).unwrap(), Msg::Hello { key, .. } if key == "key-desk"));
         for (key, version) in [("stranger", VERSION), ("old", VERSION), ("key-desk", VERSION), ("key-laptop", VERSION + 1)] {
             assert!(say_hello(key, version).is_err(), "{key} v{version} got a hello back");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_stops_reading_is_cut_off() {
+        let dir = dir("stalled");
+        let (net, rx) = start(&dir, "desk", &["laptop"], &[]);
+        let mut stream = UnixStream::connect(dir.join("desk")).unwrap();
+        write_msg(&mut stream, &Msg::Hello { version: VERSION, key: "key-laptop".into(), clipboard: false }).unwrap();
+        read_msg(&mut stream).unwrap();
+        wait_for(&rx, |e| matches!(e, Event::PeerUp(_)));
+        assert!((0..1_000_000).any(|_| !net.send("key-laptop", Msg::Frame)), "the queue keeps growing");
+        wait_for(&rx, |e| matches!(e, Event::PeerDown(_)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

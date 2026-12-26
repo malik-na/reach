@@ -18,8 +18,14 @@ const TEXT_SOURCES: [&str; 5] = [TEXT, "UTF8_STRING", "text/plain", "STRING", "T
 const TEXT_ALIASES: [&str; 4] = ["text/plain", "UTF8_STRING", "STRING", "TEXT"];
 const KEPT_AS_IS: [&str; 3] = ["text/html", "text/uri-list", "x-special/gnome-copied-files"];
 
+/// Password managers offer this beside a password, and clipboard histories skip those.
+const SECRET: &str = "x-kde-passwordManagerHint";
+
 pub const MAX_BYTES: usize = 64 << 20;
+/// A bigger clipboard gets a connection of its own, so it can't hold up the mouse.
+pub const SMALL: usize = 64 << 10;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Identifies one clipboard value: the machine it was copied on, and a
 /// counter there. Lets machines skip sending what the other side has.
@@ -30,9 +36,13 @@ pub struct Tag {
 }
 
 /// Formats to read from a selection offering `mimes`: (offered type, type to send it as).
+/// None for a password, which stays on the machine it was copied on.
 pub fn pick(mimes: &[String]) -> Vec<(String, String)> {
     let has = |m: &str| mimes.iter().any(|x| x == m);
     let mut out = vec![];
+    if has(SECRET) {
+        return out;
+    }
     if let Some(t) = TEXT_SOURCES.iter().find(|t| has(t)) {
         out.push((t.to_string(), TEXT.to_string()));
     }
@@ -46,6 +56,19 @@ pub fn pick(mimes: &[String]) -> Vec<(String, String)> {
         out.push((m.to_string(), m.to_string()));
     }
     out
+}
+
+/// Whether another machine may put a format called `mime` on the clipboard here: only what `pick` sends.
+fn known(mime: &str) -> bool {
+    let image = mime.strip_prefix("image/").is_some_and(|kind| {
+        !kind.is_empty() && kind.len() < 64 && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    });
+    mime == TEXT || KEPT_AS_IS.contains(&mime) || image
+}
+
+/// The clipboard another machine sent, if all of it is something Reach sends.
+pub fn accept(entries: &Entries) -> bool {
+    !entries.is_empty() && entries.iter().all(|(mime, _)| known(mime))
 }
 
 /// Everything to offer when putting `entries` on the clipboard.
@@ -64,10 +87,9 @@ pub fn lookup<'a>(entries: &'a Entries, mime: &str) -> Option<&'a [u8]> {
     entries.iter().find(|(m, _)| m == mime).map(|(_, d)| d.as_slice())
 }
 
-/// Read a pipe to EOF, giving up after `timeout` or past `cap` bytes.
-pub fn read_pipe(fd: OwnedFd, cap: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+/// Read a pipe to EOF, giving up at `deadline` or past `cap` bytes.
+pub fn read_pipe(fd: OwnedFd, cap: usize, deadline: Instant) -> io::Result<Vec<u8>> {
     rustix::io::ioctl_fionbio(&fd, true)?;
-    let deadline = Instant::now() + timeout;
     let mut file = File::from(fd);
     let mut out = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -85,9 +107,7 @@ pub fn read_pipe(fd: OwnedFd, cap: usize, timeout: Duration) -> io::Result<Vec<u
                 if left.is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard owner didn't answer"));
                 }
-                let ts = Timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
-                let mut fds = [PollFd::new(&file, PollFlags::IN)];
-                poll(&mut fds, Some(&ts))?;
+                wait(&file, PollFlags::IN, left)?;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -95,11 +115,32 @@ pub fn read_pipe(fd: OwnedFd, cap: usize, timeout: Duration) -> io::Result<Vec<u
     }
 }
 
-/// Write `data` to the pipe an app gave us, on a thread so a slow reader can't stall Reach.
-pub fn write_pipe(fd: OwnedFd, data: Vec<u8>) {
-    std::thread::spawn(move || {
-        let _ = rustix::io::ioctl_fionbio(&fd, false);
-        let _ = File::from(fd).write_all(&data);
+/// Wait for `file` to be ready, for `timeout` at most. Returns whether it is.
+fn wait(file: &File, ready: PollFlags, timeout: Duration) -> io::Result<bool> {
+    let ts = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+    Ok(poll(&mut [PollFd::new(file, ready)], Some(&ts))? > 0)
+}
+
+/// Write what `entries` has as `mime` to the pipe an app gave us, on a thread so a slow
+/// reader can't stall Reach. One that stops reading is given up on.
+pub fn write_pipe(fd: OwnedFd, entries: Entries, mime: String) {
+    std::thread::spawn(move || -> io::Result<()> {
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        let mut file = File::from(fd);
+        let mut data = lookup(&entries, &mime).unwrap_or_default();
+        while !data.is_empty() {
+            match file.write(data) {
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !wait(&file, PollFlags::OUT, WRITE_TIMEOUT)? {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     });
 }
 
@@ -124,11 +165,22 @@ mod tests {
         );
         assert_eq!(pick(&s(&["image/jpeg", "image/bmp"])), [("image/jpeg".into(), "image/jpeg".into())]);
         assert!(pick(&s(&["application/x-foo"])).is_empty());
+        assert!(pick(&s(&["text/plain", "x-kde-passwordManagerHint"])).is_empty());
+    }
+
+    #[test]
+    fn takes_only_formats_reach_sends() {
+        let sent = |mimes: &[&str]| accept(&Entries::new(mimes.iter().map(|m| (m.to_string(), vec![])).collect()));
+        assert!(sent(&[TEXT, "text/html", "image/svg+xml"]));
+        for odd in ["text/plain\0", "image/png\0", "image/", "application/x-foo", MARKER, ""] {
+            assert!(!sent(&[TEXT, odd]), "{odd:?}");
+        }
+        assert!(!sent(&[]));
     }
 
     #[test]
     fn offers_aliases_and_marker() {
-        let entries: Entries = vec![(TEXT.into(), b"hi".to_vec())];
+        let entries = Entries::new(vec![(TEXT.into(), b"hi".to_vec())]);
         let offered = offers(&entries);
         assert!(offered.contains(&"UTF8_STRING".to_string()));
         assert_eq!(offered.last().unwrap(), MARKER);
@@ -138,15 +190,19 @@ mod tests {
 
     #[test]
     fn reads_pipes_with_cap_and_timeout() {
+        // More than fits in a pipe, so it takes several writes.
+        let big = vec![7; 1 << 20];
+        let entries = Entries::new(vec![(TEXT.into(), big.clone())]);
+        let soon = || Instant::now() + READ_TIMEOUT;
         let (r, w) = rustix::pipe::pipe().unwrap();
-        write_pipe(w, b"hello".to_vec());
-        assert_eq!(read_pipe(r, 100, READ_TIMEOUT).unwrap(), b"hello");
+        write_pipe(w, entries.clone(), "STRING".into());
+        assert!(read_pipe(r, 2 << 20, soon()).unwrap() == big);
 
         let (r, w) = rustix::pipe::pipe().unwrap();
-        write_pipe(w, vec![7; 1000]);
-        assert!(read_pipe(r, 10, READ_TIMEOUT).is_err());
+        write_pipe(w, entries, TEXT.into());
+        assert!(read_pipe(r, 10, soon()).is_err());
 
         let (r, _w) = rustix::pipe::pipe().unwrap();
-        assert_eq!(read_pipe(r, 10, Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(read_pipe(r, 10, Instant::now() + Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

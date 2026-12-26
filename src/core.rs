@@ -219,6 +219,16 @@ impl Core {
         actions
     }
 
+    /// The row changed, so nobody controls anybody until a cursor crosses again.
+    pub fn reset(&mut self, now: Instant) -> Vec<Action> {
+        if self.controlled_by().is_none() {
+            return self.release(now);
+        }
+        self.role = Role::Idle;
+        self.settle(now);
+        vec![Action::EndControlled]
+    }
+
     /// A control message (`Enter`, `Leave`, `Cross`) arrived from `from`.
     pub fn message(&mut self, from: &str, msg: Msg, now: Instant) -> Vec<Action> {
         match msg {

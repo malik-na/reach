@@ -14,7 +14,7 @@ reach arrange laptop desktop
 ## Using it
 
 - Move the cursor off a screen edge that has a machine next to it, and keep going. Walk it back the same way.
-- Text, images and copied files' paths come along on the clipboard.
+- Text, images and copied files' paths come along on the clipboard. Passwords copied from a password manager stay where they are.
 - Stuck? Hold left Ctrl + Shift + Alt + Super to pull input back to the machine whose keyboard you're using.
 
 `reach check` shows which edge leads where and whether each machine can be reached. `reach arrange` with no names clears the row.

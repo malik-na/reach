@@ -2,19 +2,27 @@
 //! one-byte message tag and the message fields.
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 use crate::core::Side;
 
-pub const VERSION: u16 = 3;
-const MAX_FRAME: usize = 160 << 20;
+pub const VERSION: u16 = 4;
+/// Room for the biggest clipboard, and what's around it.
+const MAX_FRAME: usize = crate::clip::MAX_BYTES + (64 << 10);
+/// Nobody gets to send more than this before saying who they are.
+const MAX_HELLO: usize = 4 << 10;
+/// More formats than a clipboard is ever sent in.
+const MAX_ENTRIES: usize = 8;
 const MAX_SCREENS: usize = 64;
 
-pub type Entries = Vec<(String, Vec<u8>)>;
+/// Shared, since it can be big and goes to several places.
+pub type Entries = Arc<Vec<(String, Vec<u8>)>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     /// Machines go by their host key throughout, never by a name.
-    Hello { version: u16, key: String },
+    /// `clipboard` is for a connection that only brings one clipboard.
+    Hello { version: u16, key: String, clipboard: bool },
     Ping,
     /// The cursor arrives on the receiver at `side` edge, `y` (0..1) down it.
     Enter { session: u32, side: Side, y: f32, keymap: Vec<u8> },
@@ -42,10 +50,11 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer(vec![0; 4]);
         match self {
-            Msg::Hello { version, key } => {
+            Msg::Hello { version, key, clipboard } => {
                 w.u8(0);
                 w.u16(*version);
                 w.str(key);
+                w.u8(*clipboard as u8);
             }
             Msg::Ping => w.u8(1),
             Msg::Enter { session, side, y, keymap } => {
@@ -111,7 +120,7 @@ impl Msg {
                 w.str(origin);
                 w.u64(*seq);
                 w.u32(entries.len() as u32);
-                for (mime, data) in entries {
+                for (mime, data) in entries.iter() {
                     w.str(mime);
                     w.bytes(data);
                 }
@@ -137,7 +146,14 @@ impl Msg {
     pub fn decode(body: &[u8]) -> io::Result<Msg> {
         let mut r = Reader { b: body };
         let msg = match r.u8()? {
-            0 => Msg::Hello { version: r.u16()?, key: r.str()? },
+            0 => {
+                let (version, key) = (r.u16()?, r.str()?);
+                // Say hello to other versions too, so both can tell what's wrong.
+                if version != VERSION {
+                    return Ok(Msg::Hello { version, key, clipboard: false });
+                }
+                Msg::Hello { version, key, clipboard: r.u8()? != 0 }
+            }
             1 => Msg::Ping,
             2 => Msg::Enter { session: r.u32()?, side: Side::from_u8(r.u8()?)?, y: r.f32()?, keymap: r.bytes()? },
             3 => Msg::Leave { session: r.u32()?, next: r.str()? },
@@ -155,11 +171,14 @@ impl Msg {
                 let origin = r.str()?;
                 let seq = r.u64()?;
                 let n = r.u32()? as usize;
-                let mut entries = Vec::with_capacity(n.min(64));
+                if n > MAX_ENTRIES {
+                    return Err(bad("too many clipboard formats"));
+                }
+                let mut entries = Vec::with_capacity(n);
                 for _ in 0..n {
                     entries.push((r.str()?, r.bytes()?));
                 }
-                Msg::Clipboard { origin, seq, entries }
+                Msg::Clipboard { origin, seq, entries: Arc::new(entries) }
             }
             15 => {
                 let stamp = r.u64()?;
@@ -188,10 +207,18 @@ pub fn write_msg(w: &mut impl Write, msg: &Msg) -> io::Result<()> {
 }
 
 pub fn read_msg(r: &mut impl Read) -> io::Result<Msg> {
+    read_frame(r, MAX_FRAME)
+}
+
+pub fn read_hello(r: &mut impl Read) -> io::Result<Msg> {
+    read_frame(r, MAX_HELLO)
+}
+
+fn read_frame(r: &mut impl Read, max: usize) -> io::Result<Msg> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > MAX_FRAME {
+    if len == 0 || len > max {
         return Err(bad(format!("bad frame length {len}")));
     }
     let mut body = vec![0u8; len];
@@ -274,7 +301,7 @@ mod tests {
     #[test]
     fn round_trips_every_message() {
         let msgs = vec![
-            Msg::Hello { version: VERSION, key: "ssh-ed25519 AAAA".into() },
+            Msg::Hello { version: VERSION, key: "ssh-ed25519 AAAA".into(), clipboard: true },
             Msg::Ping,
             Msg::Enter { session: 7, side: Side::Right, y: 0.25, keymap: b"xkb_keymap {}".to_vec() },
             Msg::Leave { session: 7, next: "b".into() },
@@ -291,7 +318,7 @@ mod tests {
             Msg::Clipboard {
                 origin: "a".into(),
                 seq: u64::MAX,
-                entries: vec![("text/plain;charset=utf-8".into(), b"hi".to_vec()), ("image/png".into(), vec![0; 300])],
+                entries: vec![("text/plain;charset=utf-8".into(), b"hi".to_vec()), ("image/png".into(), vec![0; 300])].into(),
             },
             Msg::Arrangement { stamp: 1_763_000_000_000, screens: vec!["ssh-ed25519 AAAA".into()] },
             Msg::Arrangement { stamp: 0, screens: vec![] },
