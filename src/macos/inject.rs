@@ -291,8 +291,13 @@ impl InjectState {
     }
 
     pub fn set_keymap(&mut self, raw: &[u8]) {
-        self.xkb_map = if raw.is_empty() { None } else { XkbKeymap::parse(raw) };
-        self.xkb_group = 0;
+        if raw.is_empty() {
+            self.xkb_map = None;
+            self.xkb_group = 0;
+        } else {
+            // Preserve active `self.xkb_group` across mid-session `Msg::Keymap` updates.
+            self.xkb_map = XkbKeymap::parse(raw);
+        }
     }
 
     pub fn drain_release(&mut self) -> (Vec<u32>, Vec<u32>) {
@@ -693,6 +698,12 @@ mod tests {
         st.on_key(evdev::KEY_Q, false);
         assert_eq!(st.on_key(evdev::KEY_A, true).1, Some('q'));
         st.on_key(evdev::KEY_A, false);
+
+        // Mid-session Msg::Keymap update MUST preserve active group 1!
+        st.set_keymap(dual);
+        assert_eq!(st.xkb_group, 1);
+        assert_eq!(st.on_key(evdev::KEY_Q, true).1, Some('a'));
+        st.on_key(evdev::KEY_Q, false);
 
         // Cmd+Q shortcut -> NO unicode override so Cmd+Q works natively
         st.on_key(evdev::KEY_LEFTMETA, true);

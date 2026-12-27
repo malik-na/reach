@@ -5,11 +5,24 @@
 
 use std::collections::HashMap;
 
+/// Parsed XKB keysym classification:
+/// - `NoSymbol`: explicitly unset / omitted slot (may fall back per XKB rules)
+/// - `Special`: explicit non-printable/dead/unmapped keysym (e.g. `dead_acute`,
+///   `dead_diaeresis`, `VoidSymbol`) — MUST NOT fall back to group 0!
+/// - `Char(char)`: printable Unicode character
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum KeySym {
+    #[default]
+    NoSymbol,
+    Special,
+    Char(char),
+}
+
 /// Parsed XKB keymap mapping raw Linux `evdev` keycodes to per-group level
 /// tables (`groups[group_idx] = [base, Shift, AltGr, Shift+AltGr]`).
 #[derive(Debug, Default, Clone)]
 pub struct XkbKeymap {
-    levels: HashMap<u32, Vec<[Option<char>; 4]>>,
+    levels: HashMap<u32, Vec<[KeySym; 4]>>,
 }
 
 impl XkbKeymap {
@@ -42,25 +55,39 @@ impl XkbKeymap {
         altgr: bool,
     ) -> Option<char> {
         let groups = self.levels.get(&evdev_code)?;
+        // Only fall back to group 0 when the requested group is not defined
+        // for this key (or consists solely of `NoSymbol`). An explicit group
+        // containing `Special` (e.g. `dead_acute` in US-International) must NOT
+        // fall back to group 0's apostrophe!
         let syms = groups
             .get(group as usize)
-            .filter(|g| g.iter().any(Option::is_some))
+            .filter(|g| g.iter().any(|&s| s != KeySym::NoSymbol))
             .or_else(|| groups.first())?;
 
         let base_idx = if altgr { 2 } else { 0 };
-        let base_ch = syms[base_idx];
-        let shifted_ch = syms[base_idx + 1];
+        let base_sym = syms[base_idx];
+        let shifted_sym = syms[base_idx + 1];
 
-        let effective_shift = if caps_lock && base_ch.is_some_and(char::is_alphabetic) {
+        let effective_shift = if caps_lock && matches!(base_sym, KeySym::Char(c) if c.is_alphabetic()) {
             shift ^ caps_lock
         } else {
             shift
         };
 
         let ch = if effective_shift {
-            shifted_ch.or_else(|| base_ch.map(|c| c.to_uppercase().next().unwrap_or(c)))
+            match shifted_sym {
+                KeySym::Char(c) => Some(c),
+                KeySym::Special => None,
+                KeySym::NoSymbol => match base_sym {
+                    KeySym::Char(c) => c.to_uppercase().next().or(Some(c)),
+                    _ => None,
+                },
+            }
         } else {
-            base_ch
+            match base_sym {
+                KeySym::Char(c) => Some(c),
+                KeySym::Special | KeySym::NoSymbol => None,
+            }
         }?;
 
         (!ch.is_control()).then_some(ch)
@@ -143,7 +170,7 @@ fn parse_xkb_keycodes(text: &str) -> HashMap<String, u32> {
 }
 
 /// Parse `key <NAME> { ... };` blocks in `xkb_symbols` into per-group levels.
-fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32, Vec<[Option<char>; 4]>> {
+fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32, Vec<[KeySym; 4]>> {
     let mut out = HashMap::new();
     let Some(section) = extract_section(text, "xkb_symbols") else {
         return out;
@@ -188,7 +215,7 @@ fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32
 
         if let Some(&evdev_code) = keycodes.get(name) {
             let groups = extract_group_symbols(body);
-            if groups.iter().any(|g| g.iter().any(Option::is_some)) {
+            if groups.iter().any(|g| g.iter().any(|&s| s != KeySym::NoSymbol)) {
                 out.insert(evdev_code, groups);
             }
         }
@@ -211,10 +238,20 @@ fn parse_group_index(selector: &str) -> Option<usize> {
     (1..=8).contains(&n).then_some(n - 1)
 }
 
-fn parse_symbol_list(inner: &str) -> [Option<char>; 4] {
-    let mut arr = [None; 4];
+fn parse_keysym(sym: &str) -> KeySym {
+    if sym.is_empty() || sym == "NoSymbol" {
+        KeySym::NoSymbol
+    } else if let Some(ch) = keysym_to_char(sym) {
+        KeySym::Char(ch)
+    } else {
+        KeySym::Special
+    }
+}
+
+fn parse_symbol_list(inner: &str) -> [KeySym; 4] {
+    let mut arr = [KeySym::NoSymbol; 4];
     for (slot, tok) in inner.split(',').take(4).enumerate() {
-        arr[slot] = keysym_to_char(tok.trim());
+        arr[slot] = parse_keysym(tok.trim());
     }
     arr
 }
@@ -227,8 +264,8 @@ fn parse_symbol_list(inner: &str) -> [Option<char>; 4] {
 /// - Compact `{ [ a, A ] }` / `{ [ a, A ], [ q, Q ] }` / `{ type= "...", [ a, A ] }`
 ///
 /// Never misparses `type[1]= ...` or `actions[1]= ...` brackets as keysyms.
-fn extract_group_symbols(body: &str) -> Vec<[Option<char>; 4]> {
-    let mut groups: Vec<[Option<char>; 4]> = Vec::new();
+fn extract_group_symbols(body: &str) -> Vec<[KeySym; 4]> {
+    let mut groups: Vec<[KeySym; 4]> = Vec::new();
     let mut saw_explicit_symbols = false;
 
     // 1. Scan for all explicit `symbols[<group>] = [ ... ]` clauses.
@@ -264,7 +301,7 @@ fn extract_group_symbols(body: &str) -> Vec<[Option<char>; 4]> {
 
         if let Some(group_idx) = parse_group_index(sel_str) {
             if groups.len() <= group_idx {
-                groups.resize(group_idx + 1, [None; 4]);
+                groups.resize(group_idx + 1, [KeySym::NoSymbol; 4]);
             }
             groups[group_idx] = parse_symbol_list(list_inner);
         }
@@ -591,6 +628,30 @@ xkb_keymap {
         assert_eq!(keysym_to_char("0xb9"), Some('¹'));
         assert_eq!(keysym_to_char("0xa1"), Some('¡'));
         assert_eq!(keysym_to_char("0x20ac"), Some('€'));
+    }
+
+    #[test]
+    fn dead_key_group_does_not_fall_back_to_group_0_apostrophe() {
+        let us_plus_intl = r#"
+xkb_keymap {
+    xkb_keycodes "evdev" {
+        <AC11> = 48;
+    };
+    xkb_symbols "pc+us+us(intl):2" {
+        key <AC11> {
+            symbols[1]= [ apostrophe, quotedbl ],
+            symbols[2]= [ dead_acute, dead_diaeresis ]
+        };
+    };
+};
+"#;
+        let km = XkbKeymap::parse(us_plus_intl.as_bytes()).expect("should parse US + US-Intl");
+        // Group 0 (US): apostrophe and quote
+        assert_eq!(km.lookup(evdev::KEY_APOSTROPHE, 0, false, false, false), Some('\''));
+        assert_eq!(km.lookup(evdev::KEY_APOSTROPHE, 0, true, false, false), Some('"'));
+        // Group 1 (US-Intl): dead_acute / dead_diaeresis -> MUST return None (never group 0's `'`)!
+        assert_eq!(km.lookup(evdev::KEY_APOSTROPHE, 1, false, false, false), None);
+        assert_eq!(km.lookup(evdev::KEY_APOSTROPHE, 1, true, false, false), None);
     }
 
     #[test]

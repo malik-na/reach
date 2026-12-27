@@ -63,7 +63,7 @@ Install Reach using one of these methods:
 
 ## Good to know
 
-- Everything goes through Circle's SSH (`IPQoS=ef`). Reach opens no network port of its own, and macOS does **not** need Remote Login (`sshd`) turned on — macOS dials Omarchy outbound and shares keyboard, mouse, and clipboards up to 256 KiB bidirectionally (plus all macOS -> Omarchy clipboards up to 64 MiB) over Circle SSH. Enable macOS Remote Login (`sshd`) if you also want `>256 KiB` Omarchy -> macOS clipboards to stream over Reach's dedicated clipboard channel without competing with input.
+- Everything goes through Circle's SSH (`IPQoS=ef`). Reach opens no network port of its own, and macOS does **not** need Remote Login (`sshd`) turned on for keyboard, mouse, all clipboards up to 64 KiB both ways (text, file paths, small images), or large clipboards up to 64 MiB from **macOS -> Omarchy** (which use Omarchy's `sshd` on Reach's dedicated clipboard channel). Large clipboards (`> 64 KiB`) from **Omarchy -> macOS** require bidirectional Circle SSH: enable macOS Remote Login (`sshd`), authorize Omarchy's Circle SSH public key in macOS `~/.ssh/authorized_keys`, and register the Mac's `sshd` host key with Omarchy via `omarchy circle add`.
 - Machines sit in one row, left to right.
 - Supports Omarchy (Hyprland / Wayland) and macOS (Apple Silicon CoreGraphics + AppKit).
 
