@@ -99,11 +99,42 @@ impl ButtonCaptureGate {
     }
 }
 
+/// Tracks non-modifier keys pressed while capturing so an orphan `KeyUp` for a
+/// key pressed locally *before* crossing onto Linux passes through to macOS
+/// instead of being swallowed (leaving the Mac app stuck repeating the key).
+#[derive(Debug, Default)]
+pub struct KeyCaptureGate {
+    captured_held: BTreeSet<u32>,
+}
+
+impl KeyCaptureGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.captured_held.clear();
+    }
+
+    /// Returns `true` if the key event should be forwarded to the remote peer
+    /// and swallowed locally, or `false` if it is an orphan `KeyUp` that must
+    /// pass through to macOS.
+    pub fn on_captured_key(&mut self, key: u32, pressed: bool) -> bool {
+        if pressed {
+            self.captured_held.insert(key);
+            true
+        } else {
+            self.captured_held.remove(&key)
+        }
+    }
+}
+
 struct TapInner {
     active_edges: Vec<Side>,
     modifiers: ModifierCaptureState,
     scroll_gesture: ScrollGestureTracker,
     buttons: ButtonCaptureGate,
+    keys: KeyCaptureGate,
     last_edge_hit: Option<Instant>,
     desktop: VirtualDesktop,
     desktop_refreshed: Instant,
@@ -130,7 +161,7 @@ impl SharedTap {
         }
     }
 
-    fn start_capture(&self) {
+    fn start_capture(&self) -> bool {
         let live_flags = unsafe { ffi::CGEventSourceFlagsState(ffi::kCGEventSourceStateCombinedSessionState) };
         let anchor = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -138,6 +169,7 @@ impl SharedTap {
             inner.modifiers.seed_from_flags(live_flags);
             inner.scroll_gesture.reset();
             inner.buttons.reset_captured();
+            inner.keys.reset();
             inner.desktop.safe_anchor()
         };
 
@@ -150,7 +182,7 @@ impl SharedTap {
                     self.mouse_disassociated.store(false, Ordering::SeqCst);
                     self.capturing.store(false, Ordering::SeqCst);
                     info!("CGAssociateMouseAndMouseCursorPosition(false) failed: {err}");
-                    return;
+                    return false;
                 }
             }
 
@@ -171,6 +203,7 @@ impl SharedTap {
                 }
             }
         }
+        true
     }
 
     /// Idempotently restores local mouse association, optional warp to `(side, y)`,
@@ -183,6 +216,7 @@ impl SharedTap {
             inner.modifiers.reset();
             inner.scroll_gesture.reset();
             inner.buttons.reset_captured();
+            inner.keys.reset();
             inner.last_edge_hit = Some(Instant::now());
             warp.map(|(side, y)| {
                 Self::refresh_desktop_locked(&mut inner, true);
@@ -343,9 +377,9 @@ impl SharedTap {
                 let scroll_phase = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventScrollPhase) };
                 let momentum_phase = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventMomentumPhase) };
 
-                let msgs = {
+                let (msgs, wake_for_stop) = {
                     let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    inner.scroll_gesture.encode(
+                    let msgs = inner.scroll_gesture.encode(
                         is_cont,
                         pt1,
                         pt2,
@@ -355,10 +389,16 @@ impl SharedTap {
                         l2,
                         scroll_phase,
                         momentum_phase,
-                    )
+                        Instant::now(),
+                    );
+                    let wake = msgs.is_empty() && inner.scroll_gesture.next_stop_deadline().is_some();
+                    (msgs, wake)
                 };
                 if !msgs.is_empty() {
                     self.tx.send(LocalEvent::Input(msgs));
+                } else if wake_for_stop {
+                    // Wake the main poll loop so it adjusts its timeout to the 25ms AxisStop deadline.
+                    self.tx.send(LocalEvent::Input(Vec::new()));
                 }
                 ptr::null_mut()
             }
@@ -375,6 +415,14 @@ impl SharedTap {
                 let cg_keycode = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGKeyboardEventKeycode) as u16 };
                 if let Some(key) = macos_to_evdev(cg_keycode) {
                     let pressed = event_type == ffi::kCGEventKeyDown;
+                    let forward = {
+                        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        inner.keys.on_captured_key(key, pressed)
+                    };
+                    if !forward {
+                        // Orphan KeyUp for a key pressed locally before crossing: pass through to macOS.
+                        return event;
+                    }
                     self.tx.send(LocalEvent::Input(vec![Msg::Key { key, pressed }]));
                 }
                 ptr::null_mut()
@@ -496,6 +544,7 @@ impl MacCapture {
                 modifiers: ModifierCaptureState::new(),
                 scroll_gesture: ScrollGestureTracker::new(),
                 buttons: ButtonCaptureGate::new(),
+                keys: KeyCaptureGate::new(),
                 last_edge_hit: None,
                 desktop,
                 desktop_refreshed: Instant::now(),
@@ -599,14 +648,24 @@ impl MacCapture {
         inner.active_edges = edges;
     }
 
-    pub fn start_capture(&self) {
-        self.shared.start_capture();
+    pub fn start_capture(&self) -> bool {
+        self.shared.start_capture()
     }
 
     /// Return the current XKB modifier state seeded/tracked in the capture tap.
     pub fn current_modifiers_msg(&self) -> Msg {
         let inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.modifiers.xkb_modifiers_msg()
+    }
+
+    pub fn next_scroll_stop_deadline(&self) -> Option<Instant> {
+        let inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.scroll_gesture.next_stop_deadline()
+    }
+
+    pub fn flush_pending_scroll_stop(&self, now: Instant) -> Vec<Msg> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.scroll_gesture.flush_pending_stop(now)
     }
 
     pub fn stop_capture(&self, warp: Option<(Side, f32)>) {
@@ -695,6 +754,21 @@ mod tests {
         // Normal press & release while capturing ARE forwarded & swallowed
         assert!(gate.on_captured_button(btn::BTN_RIGHT, true));
         assert!(gate.on_captured_button(btn::BTN_RIGHT, false));
+    }
+
+    #[test]
+    fn key_gate_passes_orphan_pre_capture_key_up_to_macos() {
+        use crate::macos::keys::evdev;
+        let mut gate = KeyCaptureGate::new();
+
+        // Key held before crossing onto Linux -> orphan KeyUp must pass through to macOS
+        assert!(!gate.on_captured_key(evdev::KEY_A, false));
+
+        // Normal key press + release while capturing ARE forwarded & swallowed
+        assert!(gate.on_captured_key(evdev::KEY_B, true));
+        assert!(gate.on_captured_key(evdev::KEY_B, false));
+        // Duplicate release passes through
+        assert!(!gate.on_captured_key(evdev::KEY_B, false));
     }
 
     #[test]

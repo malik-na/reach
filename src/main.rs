@@ -30,7 +30,6 @@ Usage:
   reach                    Run (started for you at login)
   reach arrange A B C      Put your machines in a row, left to right, on all of them
   reach arrange            Clear the arrangement on all of them
-  reach join USER@HOST     Join a machine's Circle over SSH
   reach status [--json]    Show the arrangement
   reach check              Check the arrangement, the network and Hyprland support
   reach help               Show this help
@@ -239,7 +238,16 @@ fn service(args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(&agents_dir).map_err(|e| format!("{}: {e}", agents_dir.display()))?;
             std::fs::create_dir_all(&log_dir).map_err(|e| format!("{}: {e}", log_dir.display()))?;
 
-            let plist = render_launchd_plist(LABEL, &bin, &log_path);
+            let env_vars: Vec<(String, String)> = ["REACH_CONFIG", "XDG_CONFIG_HOME"]
+                .into_iter()
+                .filter_map(|k| {
+                    std::env::var(k)
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| (k.to_string(), v))
+                })
+                .collect();
+            let plist = render_launchd_plist(LABEL, &bin, &log_path, &env_vars);
             std::fs::write(&plist_path, plist).map_err(|e| format!("{}: {e}", plist_path.display()))?;
 
             // Reload cleanly if already loaded.
@@ -256,6 +264,10 @@ fn service(args: &[String]) -> Result<(), String> {
             println!("installed and started LaunchAgent: {}", plist_path.display());
             println!("executable: {}", bin.display());
             println!("logs: {}", log_path.display());
+            println!(
+                "note: macOS LaunchAgents do not inherit Terminal permissions — grant Accessibility & Input Monitoring directly to {} (or Reach.app) in System Settings -> Privacy & Security",
+                bin.display()
+            );
             Ok(())
         }
         Some("uninstall") => {
@@ -297,7 +309,12 @@ fn service(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn render_launchd_plist(label: &str, bin: &std::path::Path, log_path: &std::path::Path) -> String {
+fn render_launchd_plist(
+    label: &str,
+    bin: &std::path::Path,
+    log_path: &std::path::Path,
+    env_vars: &[(String, String)],
+) -> String {
     let esc = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -306,6 +323,20 @@ fn render_launchd_plist(label: &str, bin: &std::path::Path, log_path: &std::path
     };
     let bin_s = esc(&bin.to_string_lossy());
     let log_s = esc(&log_path.to_string_lossy());
+    let env_block = if env_vars.is_empty() {
+        String::new()
+    } else {
+        let mut entries = String::from("    <key>EnvironmentVariables</key>\n    <dict>\n");
+        for (k, v) in env_vars {
+            entries.push_str(&format!(
+                "        <key>{}</key>\n        <string>{}</string>\n",
+                esc(k),
+                esc(v)
+            ));
+        }
+        entries.push_str("    </dict>\n");
+        entries
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -317,7 +348,7 @@ fn render_launchd_plist(label: &str, bin: &std::path::Path, log_path: &std::path
     <array>
         <string>{bin_s}</string>
     </array>
-    <key>LimitLoadToSessionType</key>
+{env_block}    <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>RunAtLoad</key>
     <true/>
@@ -336,6 +367,39 @@ fn render_launchd_plist(label: &str, bin: &std::path::Path, log_path: &std::path
 </plist>
 "#
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_service_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn launchd_plist_persists_config_env_overrides() {
+        let plain = render_launchd_plist(
+            "org.omarchy.reach",
+            Path::new("/Applications/Reach.app/Contents/MacOS/reach"),
+            Path::new("/Users/test/Library/Logs/Reach/reach.log"),
+            &[],
+        );
+        assert!(!plain.contains("EnvironmentVariables"));
+        assert!(plain.contains("<string>Aqua</string>"));
+
+        let with_env = render_launchd_plist(
+            "org.omarchy.reach",
+            Path::new("/Applications/Reach.app/Contents/MacOS/reach"),
+            Path::new("/Users/test/Library/Logs/Reach/reach.log"),
+            &[
+                ("REACH_CONFIG".into(), "/tmp/a&b/reach.toml".into()),
+                ("XDG_CONFIG_HOME".into(), "/tmp/cfg".into()),
+            ],
+        );
+        assert!(with_env.contains("<key>EnvironmentVariables</key>"));
+        assert!(with_env.contains("<key>REACH_CONFIG</key>"));
+        assert!(with_env.contains("<string>/tmp/a&amp;b/reach.toml</string>"));
+        assert!(with_env.contains("<key>XDG_CONFIG_HOME</key>"));
+        assert!(with_env.contains("<string>/tmp/cfg</string>"));
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

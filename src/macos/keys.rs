@@ -2,8 +2,14 @@
 //! translation between macOS CoreGraphics and `omacom/reach` wire messages.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use crate::proto::Msg;
+
+/// Brief grace window after `kCGScrollPhaseEnded` before emitting `AxisStop`,
+/// so trackpad flick momentum (`kCGMomentumScrollPhaseBegin` arriving ~8ms later)
+/// stays a single continuous Wayland gesture rather than splitting into two.
+pub const SCROLL_STOP_DEBOUNCE: Duration = Duration::from_millis(25);
 
 /// Tag stamped into `kCGEventSourceUserData` on every event injected by
 /// `MacInject` so `MacCapture`'s `CGEventTap` ignores our own synthetic events
@@ -729,10 +735,12 @@ pub const fn is_arrow_evdev(code: u32) -> bool {
 }
 
 /// Tracks active continuous scroll gesture axes on macOS so `Msg::AxisStop`
-/// + `Msg::Frame` are emitted cleanly when the finger lifts or momentum ends.
+/// and `Msg::Frame` are emitted cleanly once per gesture (merging finger lift
+/// into subsequent trackpad flick momentum rather than splitting gestures).
 #[derive(Debug, Default, Clone)]
 pub struct ScrollGestureTracker {
     active_axes: [bool; 2],
+    pending_stop_at: Option<Instant>,
 }
 
 impl ScrollGestureTracker {
@@ -742,6 +750,38 @@ impl ScrollGestureTracker {
 
     pub fn reset(&mut self) {
         self.active_axes = [false; 2];
+        self.pending_stop_at = None;
+    }
+
+    pub fn next_stop_deadline(&self) -> Option<Instant> {
+        self.pending_stop_at
+    }
+
+    /// Flush a pending `AxisStop` + `Frame` once the 25ms momentum grace window
+    /// has elapsed without momentum starting.
+    pub fn flush_pending_stop(&mut self, now: Instant) -> Vec<Msg> {
+        let Some(deadline) = self.pending_stop_at else {
+            return Vec::new();
+        };
+        if now < deadline {
+            return Vec::new();
+        }
+        self.pending_stop_at = None;
+        self.drain_axis_stops()
+    }
+
+    fn drain_axis_stops(&mut self) -> Vec<Msg> {
+        let mut out = Vec::new();
+        for axis in 0..2u32 {
+            if self.active_axes[axis as usize] {
+                self.active_axes[axis as usize] = false;
+                out.push(Msg::AxisStop { axis });
+            }
+        }
+        if !out.is_empty() {
+            out.push(Msg::Frame);
+        }
+        out
     }
 
     /// Convert captured macOS CoreGraphics scroll wheel fields (including
@@ -763,6 +803,7 @@ impl ScrollGestureTracker {
         line_axis2: i64,
         scroll_phase: i64,
         momentum_phase: i64,
+        now: Instant,
     ) -> Vec<Msg> {
         let mut out = Vec::new();
         if is_continuous {
@@ -770,6 +811,12 @@ impl ScrollGestureTracker {
             let h_mac = if point_axis2 != 0 { point_axis2 as f32 } else { fixed_axis2 as f32 };
             let has_v = v_mac.abs() > f32::EPSILON;
             let has_h = h_mac.abs() > f32::EPSILON;
+
+            // Any new motion or momentum phase cancels a pending stop so a flick
+            // stays one continuous gesture until momentum ends.
+            if has_v || has_h || momentum_phase != crate::macos::ffi::kCGMomentumScrollPhaseNone {
+                self.pending_stop_at = None;
+            }
 
             if has_v || has_h {
                 out.push(Msg::AxisSource { source: 1 }); // Finger / trackpad smooth pixels
@@ -783,18 +830,21 @@ impl ScrollGestureTracker {
                 }
             }
 
-            // Emit AxisStop when touch gesture ends (without active momentum) or momentum ends.
-            let gesture_ended = ((scroll_phase == crate::macos::ffi::kCGScrollPhaseEnded
-                || scroll_phase == crate::macos::ffi::kCGScrollPhaseCancelled)
-                && momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseNone)
-                || momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseEnd;
-            if gesture_ended {
+            if scroll_phase == crate::macos::ffi::kCGScrollPhaseCancelled
+                || momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseEnd
+            {
+                self.pending_stop_at = None;
                 for axis in 0..2u32 {
                     if self.active_axes[axis as usize] {
                         self.active_axes[axis as usize] = false;
                         out.push(Msg::AxisStop { axis });
                     }
                 }
+            } else if scroll_phase == crate::macos::ffi::kCGScrollPhaseEnded
+                && momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseNone
+                && (self.active_axes[0] || self.active_axes[1])
+            {
+                self.pending_stop_at = Some(now + SCROLL_STOP_DEBOUNCE);
             }
 
             if !out.is_empty() {
@@ -901,12 +951,12 @@ mod tests {
     }
 
     #[test]
-    fn scroll_encoding_negates_both_axes_and_emits_axis_stop_on_gesture_end() {
+    fn scroll_encoding_handles_slow_stop_and_flick_momentum_as_single_gesture() {
         let mut tracker = ScrollGestureTracker::new();
+        let t0 = Instant::now();
 
-        // Trackpad: macOS +10 vertical (UP), +5 horizontal (LEFT), phase=Changed(2)
-        // -> Wayland axis 0 = -10.0 (UP), axis 1 = -5.0 (LEFT)
-        let msgs = tracker.encode(true, 10, 5, 0.0, 0.0, 0, 0, 2, 0);
+        // 1. Slow scroll stop (no momentum): Ended arms 25ms pending stop, then flushes AxisStop.
+        let msgs = tracker.encode(true, 10, 5, 0.0, 0.0, 0, 0, 2, 0, t0);
         assert_eq!(
             msgs,
             vec![
@@ -916,25 +966,32 @@ mod tests {
                 Msg::Frame,
             ]
         );
-
-        // Finger lift: 0 delta, scroll_phase=Ended(4), momentum_phase=None(0) -> AxisStop(0), AxisStop(1), Frame
-        let stop = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 4, 0);
+        let on_end = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 4, 0, t0 + Duration::from_millis(5));
+        assert!(on_end.is_empty(), "Ended should debounce instead of immediately emitting AxisStop");
+        assert!(tracker.next_stop_deadline().is_some());
+        assert!(tracker.flush_pending_stop(t0 + Duration::from_millis(15)).is_empty());
+        let flushed = tracker.flush_pending_stop(t0 + Duration::from_millis(35));
         assert_eq!(
-            stop,
+            flushed,
             vec![Msg::AxisStop { axis: 0 }, Msg::AxisStop { axis: 1 }, Msg::Frame]
         );
 
-        // Momentum phase: vertical scroll then MomentumEnd(3) -> AxisStop(0), Frame
-        let mom = tracker.encode(true, -6, 0, 0.0, 0.0, 0, 0, 0, 2);
+        // 2. Trackpad flick with momentum: Ended followed 8ms later by momentum Begin(1)
+        //    cancels pending stop so Linux receives ONE continuous gesture!
+        let t1 = t0 + Duration::from_millis(100);
+        let _ = tracker.encode(true, -12, 0, 0.0, 0.0, 0, 0, 2, 0, t1);
+        assert!(tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 4, 0, t1 + Duration::from_millis(4)).is_empty());
+        let mom_begin = tracker.encode(true, -8, 0, 0.0, 0.0, 0, 0, 0, 1, t1 + Duration::from_millis(12));
         assert_eq!(
-            mom,
-            vec![Msg::AxisSource { source: 1 }, Msg::Axis { axis: 0, value: 6.0 }, Msg::Frame]
+            mom_begin,
+            vec![Msg::AxisSource { source: 1 }, Msg::Axis { axis: 0, value: 8.0 }, Msg::Frame]
         );
-        let mom_end = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 0, 3);
+        assert!(tracker.next_stop_deadline().is_none(), "momentum must cancel pending stop");
+        let mom_end = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 0, 3, t1 + Duration::from_millis(60));
         assert_eq!(mom_end, vec![Msg::AxisStop { axis: 0 }, Msg::Frame]);
 
-        // Mouse wheel: macOS -1 line (DOWN) -> Wayland value120 = +120, Axis = +15.0
-        let msgs = tracker.encode(false, 0, 0, 0.0, 0.0, -1, 0, 0, 0);
+        // 3. Mouse wheel: macOS -1 line (DOWN) -> Wayland value120 = +120, Axis = +15.0
+        let msgs = tracker.encode(false, 0, 0, 0.0, 0.0, -1, 0, 0, 0, t1);
         assert_eq!(
             msgs,
             vec![

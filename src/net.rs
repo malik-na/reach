@@ -33,6 +33,10 @@ const CONTROLLED_DEAD_AFTER: Duration = Duration::from_secs(5);
 const MAX_QUEUED: usize = 10_000;
 /// How long a clipboard may go without getting any further.
 const CLIPBOARD_STALLED: Duration = Duration::from_secs(20);
+/// Upper bound for falling back to the interactive session link when a peer does
+/// not accept inbound SSH for dedicated clipboard channels (keeps key releases
+/// and mouse motion responsive on slow links).
+const INLINE_CLIPBOARD_FALLBACK_MAX: usize = 2 << 20;
 const DIAL_CHECK_EVERY: Duration = Duration::from_secs(2);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Logging in to the other machine takes a few round trips before Reach answers.
@@ -125,7 +129,8 @@ impl Net {
     /// Send a clipboard. A big one goes over a connection of its own, because everything
     /// on this one waits its turn, and input can't. If opening a dedicated SSH tunnel fails
     /// (for example, when a macOS peer has Remote Login / sshd turned off), fall back to
-    /// the existing bidirectional session connection so large clipboards still get through.
+    /// the existing bidirectional session connection only up to `INLINE_CLIPBOARD_FALLBACK_MAX`
+    /// so giant clipboards can never stall key releases on slow links.
     pub fn send_clipboard(&self, to: &str, clipboard: Msg, size: usize) {
         if size <= crate::clip::SMALL {
             self.send(to, clipboard);
@@ -140,9 +145,20 @@ impl Net {
                 stream.shutdown(Shutdown::Write)
             });
             if let Err(e) = sent {
-                debug!("dedicated clipboard channel to {} failed ({e}); falling back to session link", inner.name(&to));
-                if !net.send(&to, clipboard) {
-                    info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+                if size <= INLINE_CLIPBOARD_FALLBACK_MAX {
+                    debug!(
+                        "dedicated clipboard channel to {} failed ({e}); falling back to session link ({size} bytes)",
+                        inner.name(&to)
+                    );
+                    if !net.send(&to, clipboard) {
+                        info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+                    }
+                } else {
+                    info!(
+                        "couldn't send {} MiB clipboard to {} without inbound SSH ({e})",
+                        size >> 20,
+                        inner.name(&to)
+                    );
                 }
             }
         });
@@ -173,7 +189,14 @@ fn dial_loop(inner: Arc<Inner>, woken: Receiver<()>) {
     loop {
         let (me, peers) = {
             let config = inner.config.lock().unwrap();
-            (config.layout.me.clone(), config.peers().map(str::to_string).collect::<Vec<_>>())
+            let mut peers: Vec<String> = config.peers().map(str::to_string).collect();
+            if peers.is_empty()
+                && inner.carrier.dial_unarranged()
+                && let Some(ring) = inner.carrier.ring()
+            {
+                peers = ring.machines.into_iter().map(|m| m.key).collect();
+            }
+            (config.layout.me.clone(), peers)
         };
         let now = Instant::now();
         let connected: HashSet<String> = inner.links.lock().unwrap().keys().cloned().collect();
@@ -572,8 +595,8 @@ mod tests {
         wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
         wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
 
-        // a sends a >64 KiB clipboard to b; dedicated dial fails (sshd off), so it falls
-        // back seamlessly to the existing bidirectional session link.
+        // a sends a >64 KiB (<= 2 MiB) clipboard to b; dedicated dial fails (sshd off),
+        // so it falls back seamlessly to the existing bidirectional session link.
         let payload = vec![0x89u8; crate::clip::SMALL + 4096];
         let entries = crate::proto::Entries::new(vec![("image/png".to_string(), payload)]);
         a.send_clipboard(
@@ -584,6 +607,64 @@ mod tests {
 
         let got = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Clipboard { .. })));
         assert!(matches!(got, Event::Net(from, Msg::Clipboard { seq: 7, entries: e, .. }) if from == "key-a" && e == entries));
+
+        // Oversized (> 2 MiB) clipboard is NOT forced onto the interactive session link
+        // when dedicated dial fails, so key releases and motion are never blocked.
+        let huge_size = INLINE_CLIPBOARD_FALLBACK_MAX + 1024;
+        let huge_entries = crate::proto::Entries::new(vec![("image/png".to_string(), vec![0u8; huge_size])]);
+        a.send_clipboard(
+            "key-b",
+            Msg::Clipboard { origin: "a".into(), seq: 8, entries: huge_entries },
+            huge_size,
+        );
+        assert!(a.send("key-b", Msg::Key { key: 42, pressed: false }));
+        let got_key = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Key { .. })));
+        assert!(matches!(got_key, Event::Net(from, Msg::Key { key: 42, pressed: false }) if from == "key-a"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unarranged_peer_dials_circle_when_carrier_enables_dial_unarranged() {
+        struct UnarrangedDialer {
+            dir: PathBuf,
+            me: &'static str,
+            others: &'static [&'static str],
+        }
+        impl Carrier for UnarrangedDialer {
+            fn ring(&self) -> Option<Ring> {
+                ring(self.me, self.others)
+            }
+            fn listen(&self) -> io::Result<UnixListener> {
+                UnixListener::bind(self.dir.join(self.me))
+            }
+            fn connect(&self, machine: &str) -> io::Result<Tunnel> {
+                Ok(Tunnel::direct(UnixStream::connect(self.dir.join(machine))?))
+            }
+            fn retry_every(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn head_start(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn dial_unarranged(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = dir("unarranged-dial");
+        // Omarchy ("a") has the arrangement, Mac ("b") is unarranged and dials out.
+        let (_a, rx_a) = start(&dir, "a", &["b"], &["a", "b"]);
+        let (tx_b, rx_b) = events::channel().unwrap();
+        let config_b = Config::new(Arrangement::default(), ring("b", &["a"]));
+        let _b = Net::start(
+            config_b,
+            tx_b,
+            UnarrangedDialer { dir: dir.clone(), me: "b", others: &["a"] },
+        )
+        .unwrap();
+
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -6,6 +6,7 @@ mod ffi;
 mod inject;
 mod keys;
 mod topology;
+mod xkb;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -279,7 +280,13 @@ impl MacApp {
             match action {
                 Action::StartCapture => {
                     self.capture.set_controlled(false);
-                    self.capture.start_capture();
+                    if !self.capture.start_capture() {
+                        info!("failed to start macOS capture — staying on local screen");
+                        // Recover Core cleanly to Idle without sending Msg::Enter to the peer.
+                        let _ = self.core.release(Instant::now());
+                        self.capture.stop_capture(None);
+                        break;
+                    }
                 }
                 Action::StopCapture => {
                     if let Some(Action::Warp { side, y }) = actions.get(i + 1) {
@@ -307,9 +314,9 @@ impl MacApp {
                         self.send(to, mods);
                     }
                 }
-                Action::BeginControlled { .. } => {
+                Action::BeginControlled { keymap } => {
                     self.capture.set_controlled(true);
-                    self.inject.begin_controlled();
+                    self.inject.begin_controlled(keymap);
                 }
                 Action::EndControlled => {
                     self.inject.end_controlled();
@@ -401,19 +408,33 @@ pub fn run(config: Config) -> Result<(), String> {
     log_arrangement(&app.config);
     info!("hold left Ctrl+Shift+Alt+Cmd to pull input back to this machine");
 
-    // 250ms poll timeout guarantees prompt exit on SIGINT/SIGTERM while waking
-    // in <0.1ms for all input and network events.
-    let timeout = Timespec { tv_sec: 0, tv_nsec: 250_000_000 };
+    // Default 250ms poll timeout guarantees prompt exit on SIGINT/SIGTERM while
+    // tightening dynamically to pending 25ms AxisStop deadlines for trackpad flicks.
+    let base_timeout = Duration::from_millis(250);
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         while let Ok(ev) = local_rx.try_recv() {
             app.handle_local(ev);
+        }
+        let now = Instant::now();
+        let stop_msgs = app.capture.flush_pending_scroll_stop(now);
+        if !stop_msgs.is_empty() {
+            app.handle_local(LocalEvent::Input(stop_msgs));
         }
         while let Ok(ev) = rx.rx.try_recv() {
             app.handle_event(ev);
         }
         app.sync_edges();
 
+        let wait_dur = app
+            .capture
+            .next_scroll_stop_deadline()
+            .map(|d| d.saturating_duration_since(Instant::now()).min(base_timeout))
+            .unwrap_or(base_timeout);
+        let timeout = Timespec {
+            tv_sec: wait_dur.as_secs() as _,
+            tv_nsec: wait_dur.subsec_nanos() as _,
+        };
         let mut fds = [PollFd::new(&local_wake, PollFlags::IN), PollFd::new(&rx.wake, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -494,4 +515,31 @@ pub fn request_permissions() -> Result<(), String> {
         println!("Then restart your terminal (or run `reach service install`) and verify with `reach check`.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::{Action, Core, Layout, Role, Side};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_capture_recovers_core_to_idle_so_next_edge_works() {
+        let layout = Layout { screens: vec!["mac".into(), "omarchy".into()], me: "mac".into() };
+        let mut core = Core::new(layout, 1);
+        core.peer_up("omarchy");
+        let t0 = Instant::now();
+
+        let actions = core.edge(Side::Right, 0.5, t0);
+        assert!(matches!(actions.first(), Some(Action::StartCapture)));
+        assert!(matches!(core.role(), Role::Controlling { .. }));
+
+        // Simulate StartCapture failing: release Core immediately without sending Enter
+        let _ = core.release(t0);
+        assert_eq!(core.role(), &Role::Idle);
+
+        // After settle window, crossing again succeeds!
+        let next = core.edge(Side::Right, 0.5, t0 + Duration::from_millis(300));
+        assert!(matches!(next.first(), Some(Action::StartCapture)));
+        assert!(matches!(core.role(), Role::Controlling { .. }));
+    }
 }

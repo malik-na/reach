@@ -234,6 +234,14 @@ unsafe extern "C" {
         key_down: bool,
     ) -> CGEventRef;
 
+    pub fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+
+    pub fn CGEventSetType(event: CGEventRef, event_type: CGEventType);
+
     pub fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,
         units: CGScrollEventUnit,

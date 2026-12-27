@@ -13,6 +13,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::clip::{self, Tag};
+use crate::debug;
 use crate::macos::ffi;
 use crate::proto::Entries;
 
@@ -527,97 +528,141 @@ pub fn probe() -> Result<(isize, Vec<String>), String> {
     }
 }
 
-/// Read current `NSPasteboard` entries in Reach's whitelisted MIME format.
-pub fn read_entries() -> Result<(isize, Entries), String> {
-    let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _pool = AutoreleasePool::push();
-    unsafe {
-        let pb = general_pasteboard()?;
-        let cc = pasteboard_change_count(pb);
-        let types = pasteboard_types(pb);
-        let plan = plan_pasteboard_reads(&types);
-        let mut out = Vec::new();
-        let mut total = 0usize;
-        let mut have_file_paths = false;
+/// Convert an optional raw TIFF buffer outside `PASTEBOARD_LOCK` and append the
+/// resulting PNG to `base`. If the TIFF is oversized or conversion fails, log
+/// and skip ONLY the image so any already-read text/HTML entries are preserved.
+pub fn finalize_read_entries(
+    mut base: Vec<(String, Vec<u8>)>,
+    raw_tiff: Option<Vec<u8>>,
+    convert: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+) -> Vec<(String, Vec<u8>)> {
+    let total: usize = base.iter().map(|(_, d)| d.len()).sum();
+    if let Some(tiff) = raw_tiff {
+        if tiff.len() > MAX_RAW_TIFF_BYTES {
+            debug!("skipping oversized TIFF clipboard image ({} bytes)", tiff.len());
+        } else {
+            match convert(&tiff) {
+                Ok(png) if !png.is_empty() && total + png.len() <= clip::MAX_BYTES => {
+                    base.push(("image/png".to_string(), png));
+                }
+                Ok(_) => {}
+                Err(e) => debug!("skipping TIFF clipboard image after ImageIO error: {e}"),
+            }
+        }
+    }
+    base
+}
 
-        for item in plan {
-            match item {
-                ReadPlan::FileUrls => {
-                    let paths = pasteboard_file_paths(pb)?;
-                    let formatted = format_file_paths_for_reach(&paths);
-                    if !formatted.is_empty() {
-                        have_file_paths = true;
-                        for (mime, bytes) in formatted {
-                            if total + bytes.len() <= clip::MAX_BYTES {
-                                total += bytes.len();
-                                out.push((mime, bytes));
+/// Read current `NSPasteboard` entries in Reach's whitelisted MIME format.
+///
+/// Safety & concurrency guarantees:
+/// - Snapshots `changeCount` before and after reading under `PASTEBOARD_LOCK`:
+///   if another app (e.g. a password manager) mutated the pasteboard mid-read,
+///   the batch is discarded so concealed text can never sync.
+/// - Drops `PASTEBOARD_LOCK` BEFORE running `ImageIO` TIFF->PNG conversion so
+///   large image conversions never stall main-thread `probe()` or `write_entries()`.
+/// - If TIFF conversion fails or exceeds caps, only the image is skipped; text
+///   and HTML entries are still returned.
+pub fn read_entries() -> Result<(isize, Entries), String> {
+    let (cc, base, raw_tiff) = {
+        let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _pool = AutoreleasePool::push();
+        unsafe {
+            let pb = general_pasteboard()?;
+            let cc_before = pasteboard_change_count(pb);
+            let types = pasteboard_types(pb);
+            let plan = plan_pasteboard_reads(&types);
+            let mut out = Vec::new();
+            let mut total = 0usize;
+            let mut have_file_paths = false;
+            let mut raw_tiff: Option<Vec<u8>> = None;
+
+            for item in plan {
+                match item {
+                    ReadPlan::FileUrls => {
+                        let paths = pasteboard_file_paths(pb)?;
+                        let formatted = format_file_paths_for_reach(&paths);
+                        if !formatted.is_empty() {
+                            have_file_paths = true;
+                            for (mime, bytes) in formatted {
+                                if total + bytes.len() <= clip::MAX_BYTES {
+                                    total += bytes.len();
+                                    out.push((mime, bytes));
+                                }
                             }
                         }
                     }
-                }
-                ReadPlan::TextUtf8 => {
-                    // When Finder copies files, `public.utf8-plain-text` only has bare
-                    // basenames; keep the full resolved paths from FileUrls instead.
-                    if have_file_paths {
-                        continue;
-                    }
-                    let b = match pasteboard_data_for_type(pb, c"public.utf8-plain-text")? {
-                        Some(b) => b,
-                        None => match pasteboard_data_for_type(pb, c"NSStringPboardType")? {
+                    ReadPlan::TextUtf8 => {
+                        // When Finder copies files, `public.utf8-plain-text` only has bare
+                        // basenames; keep the full resolved paths from FileUrls instead.
+                        if have_file_paths {
+                            continue;
+                        }
+                        let b = match pasteboard_data_for_type(pb, c"public.utf8-plain-text")? {
                             Some(b) => b,
-                            None => continue,
-                        },
-                    };
-                    if b.is_empty() || std::str::from_utf8(&b).is_err() {
-                        continue;
+                            None => match pasteboard_data_for_type(pb, c"NSStringPboardType")? {
+                                Some(b) => b,
+                                None => continue,
+                            },
+                        };
+                        if b.is_empty() || std::str::from_utf8(&b).is_err() {
+                            continue;
+                        }
+                        if total + b.len() <= clip::MAX_BYTES {
+                            total += b.len();
+                            out.push((clip::TEXT.to_string(), b));
+                        }
                     }
-                    if total + b.len() <= clip::MAX_BYTES {
-                        total += b.len();
-                        out.push((clip::TEXT.to_string(), b));
+                    ReadPlan::Html => {
+                        let Some(b) = pasteboard_data_for_type(pb, c"public.html")? else { continue };
+                        if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                            total += b.len();
+                            out.push(("text/html".to_string(), b));
+                        }
                     }
-                }
-                ReadPlan::Html => {
-                    let Some(b) = pasteboard_data_for_type(pb, c"public.html")? else { continue };
-                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
-                        total += b.len();
-                        out.push(("text/html".to_string(), b));
+                    ReadPlan::Png => {
+                        let Some(b) = pasteboard_data_for_type(pb, c"public.png")? else { continue };
+                        if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                            total += b.len();
+                            out.push(("image/png".to_string(), b));
+                        }
                     }
-                }
-                ReadPlan::Png => {
-                    let Some(b) = pasteboard_data_for_type(pb, c"public.png")? else { continue };
-                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
-                        total += b.len();
-                        out.push(("image/png".to_string(), b));
+                    ReadPlan::Jpeg => {
+                        let Some(b) = pasteboard_data_for_type(pb, c"public.jpeg")? else { continue };
+                        if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                            total += b.len();
+                            out.push(("image/jpeg".to_string(), b));
+                        }
                     }
-                }
-                ReadPlan::Jpeg => {
-                    let Some(b) = pasteboard_data_for_type(pb, c"public.jpeg")? else { continue };
-                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
-                        total += b.len();
-                        out.push(("image/jpeg".to_string(), b));
-                    }
-                }
-                ReadPlan::TiffToPng => {
-                    let tiff = match pasteboard_data_for_type(pb, c"public.tiff")? {
-                        Some(b) => b,
-                        None => match pasteboard_data_for_type(pb, c"NeXT TIFF v4.0 pasteboard type")? {
+                    ReadPlan::TiffToPng => {
+                        let tiff = match pasteboard_data_for_type(pb, c"public.tiff")? {
                             Some(b) => b,
-                            None => continue,
-                        },
-                    };
-                    if tiff.is_empty() {
-                        continue;
-                    }
-                    let png = tiff_to_png(&tiff)?;
-                    if !png.is_empty() && total + png.len() <= clip::MAX_BYTES {
-                        total += png.len();
-                        out.push(("image/png".to_string(), png));
+                            None => match pasteboard_data_for_type(pb, c"NeXT TIFF v4.0 pasteboard type")? {
+                                Some(b) => b,
+                                None => continue,
+                            },
+                        };
+                        if !tiff.is_empty() {
+                            raw_tiff = Some(tiff);
+                        }
                     }
                 }
             }
+
+            // Re-verify changeCount before dropping lock: if another process (e.g. a
+            // password manager) replaced the pasteboard mid-read, discard the snapshot.
+            let cc_after = pasteboard_change_count(pb);
+            if cc_after != cc_before {
+                debug!("pasteboard changed mid-read ({cc_before} -> {cc_after}); discarding snapshot");
+                return Ok((cc_after, Arc::new(Vec::new())));
+            }
+            (cc_before, out, raw_tiff)
         }
-        Ok((cc, Arc::new(out)))
-    }
+    };
+
+    // Perform potentially slow ImageIO TIFF->PNG conversion OUTSIDE PASTEBOARD_LOCK.
+    let entries = finalize_read_entries(base, raw_tiff, tiff_to_png);
+    Ok((cc, Arc::new(entries)))
 }
 
 /// Write Reach `Entries` to `NSPasteboard`.
@@ -855,6 +900,18 @@ mod tests {
 
         let png = tiff_to_png(&tiff).expect("ImageIO TIFF->PNG should succeed");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn failed_tiff_conversion_preserves_already_read_text_and_html() {
+        let base = vec![
+            (clip::TEXT.to_string(), b"hello world".to_vec()),
+            ("text/html".to_string(), b"<b>hello</b>".to_vec()),
+        ];
+        let result = finalize_read_entries(base.clone(), Some(vec![0, 1, 2, 3]), |_| {
+            Err("corrupt TIFF".into())
+        });
+        assert_eq!(result, base);
     }
 
     #[test]

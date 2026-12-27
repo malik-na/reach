@@ -46,11 +46,13 @@ Install Reach using one of these methods:
    reach permissions
    reach check
    ```
+   > **Login agent permissions**: `reach service install` runs as a macOS `Aqua` LaunchAgent and does **not** inherit permissions granted to Terminal. Even if `reach check` passes in Terminal, make sure **Accessibility** and **Input Monitoring** are granted directly to `/Applications/Reach.app` (or the installed source binary) in *System Settings -> Privacy & Security* — e.g. by running `/Applications/Reach.app/Contents/MacOS/reach permissions` or adding `Reach.app` manually.
 4. **Run at login** (or run `reach` in the foreground):
    ```sh
    reach service install
    reach service status
    ```
+   If you use `REACH_CONFIG` or `XDG_CONFIG_HOME`, `reach service install` persists them into the LaunchAgent plist automatically.
 
 ## Using it
 

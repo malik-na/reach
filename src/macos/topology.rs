@@ -47,7 +47,7 @@ impl Rect {
     }
 
     pub fn contains(&self, p: Point) -> bool {
-        p.x >= self.min_x() && p.x <= self.max_x() && p.y >= self.min_y() && p.y <= self.max_y()
+        p.x >= self.min_x() && p.x < self.max_x() && p.y >= self.min_y() && p.y < self.max_y()
     }
 }
 
@@ -143,10 +143,7 @@ impl VirtualDesktop {
         }
         for d in &self.displays {
             if d.bounds.contains(p) {
-                return Point::new(
-                    p.x.clamp(d.bounds.min_x(), (d.bounds.max_x() - 1.0).max(d.bounds.min_x())),
-                    p.y.clamp(d.bounds.min_y(), (d.bounds.max_y() - 1.0).max(d.bounds.min_y())),
-                );
+                return p;
             }
         }
         let mut best = Point::new(
@@ -178,13 +175,14 @@ impl VirtualDesktop {
         self.clamp(Point::new(x, y))
     }
 
-    /// Check if `point` is at `side` (within `tol_px`) while moving toward `side`,
+    /// Check if `point` is at `side` (within `tol_px`) while strictly moving
+    /// toward `side` (rejecting pure vertical motion where `dx == 0.0`),
     /// returning the normalized `0.0..=1.0` vertical coordinate.
     pub fn hit_edge(&self, point: Point, dx: f64, side: Side, tol_px: f64) -> Option<f32> {
         let tol = tol_px.max(0.0);
         let hit = match side {
-            Side::Left => dx <= 0.0 && point.x <= self.bounds.min_x() + tol,
-            Side::Right => dx >= 0.0 && point.x >= self.bounds.max_x() - 1.0 - tol,
+            Side::Left => dx < 0.0 && point.x <= self.bounds.min_x() + tol,
+            Side::Right => dx > 0.0 && point.x >= self.bounds.max_x() - 1.0 - tol,
         };
         if !hit {
             return None;
@@ -244,6 +242,20 @@ mod tests {
         // Right edge is at x = 1727
         let right_hit = vd.hit_edge(Point::new(1727.0, 558.0), 1.0, Side::Right, 2.0);
         assert!(right_hit.is_some());
+
+        // Pure vertical movement (dx == 0) near an edge MUST NOT trigger a switch!
+        assert!(vd.hit_edge(Point::new(-1919.0, 558.0), 0.0, Side::Left, 2.0).is_none());
+        assert!(vd.hit_edge(Point::new(1727.0, 558.0), 0.0, Side::Right, 2.0).is_none());
+
+        // Internal monitor seam (x=0 between [-1920, 0) and [0, 1728)): +1pt steps cross cleanly!
+        let mut p = Point::new(-1.0, 500.0);
+        p = vd.clamp(Point::new(p.x + 1.0, p.y));
+        assert!((p.x - 0.0).abs() < 1e-6);
+        p = vd.clamp(Point::new(p.x + 1.0, p.y));
+        assert!((p.x - 1.0).abs() < 1e-6);
+        // And stepping back left crosses 0 -> -1 cleanly
+        p = vd.clamp(Point::new(p.x - 2.0, p.y));
+        assert!((p.x - (-1.0)).abs() < 1e-6);
 
         // Warp inset stays safely away from outer edge
         let wp = vd.warp_point(Side::Right, 0.5, 12.0);

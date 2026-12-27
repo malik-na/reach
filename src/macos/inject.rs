@@ -15,9 +15,10 @@ use crate::core::Side;
 use crate::debug;
 use crate::macos::ffi;
 use crate::macos::keys::{
-    SYNTHETIC_EVENT_TAG, btn, compute_cg_flags, evdev_button_to_macos, evdev_to_macos,
+    SYNTHETIC_EVENT_TAG, btn, cg_flags, compute_cg_flags, evdev, evdev_button_to_macos, evdev_to_macos, mac_vk, xkb,
 };
 use crate::macos::topology::{Point, VirtualDesktop, cursor_position};
+use crate::macos::xkb::XkbKeymap;
 use crate::proto::Msg;
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(500);
@@ -46,6 +47,8 @@ pub struct InjectState {
     pub held_buttons: BTreeSet<u32>,
     pub xkb_depressed: u32,
     pub xkb_locked: u32,
+    pub last_posted_flags: u64,
+    pub xkb_map: Option<XkbKeymap>,
     last_click_btn: Option<u32>,
     last_click_pos: Option<Point>,
     last_click_time: Option<Instant>,
@@ -190,11 +193,110 @@ impl InjectState {
         compute_cg_flags(&self.held_keys, self.xkb_depressed, self.xkb_locked, current_evdev)
     }
 
+    /// Update held keys and immediately clear corresponding `xkb_depressed` bits
+    /// when a modifier key is released (so a `Key { pressed: false }` arriving
+    /// before `Msg::Modifiers` never leaves a modifier flag stuck active).
+    pub fn on_key(&mut self, key: u32, pressed: bool) -> (u64, Option<char>) {
+        if pressed {
+            self.held_keys.insert(key);
+        } else {
+            self.held_keys.remove(&key);
+            match key {
+                evdev::KEY_LEFTSHIFT | evdev::KEY_RIGHTSHIFT
+                    if !self.held_keys.contains(&evdev::KEY_LEFTSHIFT)
+                        && !self.held_keys.contains(&evdev::KEY_RIGHTSHIFT) =>
+                {
+                    self.xkb_depressed &= !xkb::SHIFT;
+                }
+                evdev::KEY_LEFTCTRL | evdev::KEY_RIGHTCTRL
+                    if !self.held_keys.contains(&evdev::KEY_LEFTCTRL)
+                        && !self.held_keys.contains(&evdev::KEY_RIGHTCTRL) =>
+                {
+                    self.xkb_depressed &= !xkb::CTRL;
+                }
+                evdev::KEY_LEFTALT | evdev::KEY_RIGHTALT
+                    if !self.held_keys.contains(&evdev::KEY_LEFTALT)
+                        && !self.held_keys.contains(&evdev::KEY_RIGHTALT) =>
+                {
+                    self.xkb_depressed &= !(xkb::MOD1 | xkb::MOD5);
+                }
+                evdev::KEY_LEFTMETA | evdev::KEY_RIGHTMETA
+                    if !self.held_keys.contains(&evdev::KEY_LEFTMETA)
+                        && !self.held_keys.contains(&evdev::KEY_RIGHTMETA) =>
+                {
+                    self.xkb_depressed &= !xkb::MOD4;
+                }
+                _ => {}
+            }
+        }
+
+        let mut flags = self.current_flags(Some(key));
+        self.last_posted_flags = self.current_flags(None);
+
+        // Apply remote XKB layout Unicode override for printable non-shortcut keys.
+        let unicode = if pressed {
+            let shortcut = (flags & (cg_flags::CONTROL | cg_flags::COMMAND)) != 0;
+            if !shortcut {
+                let shift = (flags & cg_flags::SHIFT) != 0;
+                let caps = (flags & cg_flags::ALPHA_SHIFT) != 0;
+                let altgr = (self.xkb_depressed & xkb::MOD5) != 0 || self.held_keys.contains(&evdev::KEY_RIGHTALT);
+                let ch = self.xkb_map.as_ref().and_then(|km| km.lookup(key, shift, caps, altgr));
+                if ch.is_some() && altgr {
+                    // Strip Option/Alternate so macOS inserts the exact XKB AltGr glyph
+                    // rather than interpreting Option+key locally.
+                    flags &= !(cg_flags::ALTERNATE | cg_flags::DEV_LALT | cg_flags::DEV_RALT);
+                }
+                ch
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (flags, unicode)
+    }
+
+    /// Update XKB modifier state from `Msg::Modifiers`. Returns `Some((vk, new_flags))`
+    /// when effective `CGEventFlags` changed so `MacInject` emits a `kCGEventFlagsChanged`
+    /// event immediately to macOS apps.
+    pub fn on_modifiers(&mut self, depressed: u32, locked: u32) -> Option<(u16, u64)> {
+        self.xkb_depressed = depressed;
+        self.xkb_locked = locked;
+        let new_flags = self.current_flags(None);
+        let diff = new_flags ^ self.last_posted_flags;
+        if diff == 0 {
+            return None;
+        }
+        self.last_posted_flags = new_flags;
+        let vk = if (diff & cg_flags::SHIFT) != 0 {
+            mac_vk::KVK_SHIFT
+        } else if (diff & cg_flags::CONTROL) != 0 {
+            mac_vk::KVK_CONTROL
+        } else if (diff & cg_flags::ALTERNATE) != 0 {
+            mac_vk::KVK_OPTION
+        } else if (diff & cg_flags::COMMAND) != 0 {
+            mac_vk::KVK_COMMAND
+        } else if (diff & cg_flags::ALPHA_SHIFT) != 0 {
+            mac_vk::KVK_CAPS_LOCK
+        } else {
+            mac_vk::KVK_SHIFT
+        };
+        Some((vk, new_flags))
+    }
+
+    pub fn set_keymap(&mut self, raw: &[u8]) {
+        if !raw.is_empty() {
+            self.xkb_map = XkbKeymap::parse(raw);
+        }
+    }
+
     pub fn drain_release(&mut self) -> (Vec<u32>, Vec<u32>) {
         let buttons: Vec<u32> = std::mem::take(&mut self.held_buttons).into_iter().collect();
         let keys: Vec<u32> = std::mem::take(&mut self.held_keys).into_iter().collect();
         self.xkb_depressed = 0;
         self.xkb_locked = 0;
+        self.last_posted_flags = 0;
         self.cursor = None;
         self.axis_source = None;
         self.axis_v120 = [0, 0];
@@ -255,11 +357,12 @@ impl MacInject {
         p
     }
 
-    pub fn begin_controlled(&mut self) {
+    pub fn begin_controlled(&mut self, keymap: &[u8]) {
         if let Ok(vd) = VirtualDesktop::query() {
             self.desktop = vd;
         }
         self.end_controlled();
+        self.state.set_keymap(keymap);
     }
 
     pub fn warp(&mut self, side: Side, y: f32) {
@@ -316,13 +419,18 @@ impl MacInject {
                 }
                 None
             }
+            Msg::Keymap { keymap } => {
+                self.state.set_keymap(&keymap);
+                None
+            }
             Msg::Key { key, pressed } => {
                 self.post_key(key, pressed);
                 None
             }
             Msg::Modifiers { depressed, locked, .. } => {
-                self.state.xkb_depressed = depressed;
-                self.state.xkb_locked = locked;
+                if let Some((vk, new_flags)) = self.state.on_modifiers(depressed, locked) {
+                    self.post_flags_changed(vk, new_flags);
+                }
                 None
             }
             _ => None,
@@ -432,22 +540,34 @@ impl MacInject {
         }
     }
 
-    fn post_key(&mut self, key: u32, pressed: bool) {
-        if pressed {
-            self.state.held_keys.insert(key);
-        } else {
-            self.state.held_keys.remove(&key);
+    fn post_flags_changed(&self, vk: u16, flags: u64) {
+        unsafe {
+            let Some(ev) = ffi::CfOwned::from_raw(ffi::CGEventCreateKeyboardEvent(self.source_ptr(), vk, false)) else {
+                return;
+            };
+            ffi::CGEventSetType(ev.as_ptr(), ffi::kCGEventFlagsChanged);
+            ffi::CGEventSetFlags(ev.as_ptr(), flags);
+            ffi::CGEventSetIntegerValueField(ev.as_ptr(), ffi::kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+            ffi::CGEventPost(ffi::kCGHIDEventTap, ev.as_ptr());
         }
+    }
+
+    fn post_key(&mut self, key: u32, pressed: bool) {
+        let (flags, unicode) = self.state.on_key(key, pressed);
         let Some(vk) = evdev_to_macos(key) else {
             debug!("ignoring unmapped evdev key {key}");
             return;
         };
-        let flags = self.state.current_flags(Some(key));
         unsafe {
             let Some(ev) = ffi::CfOwned::from_raw(ffi::CGEventCreateKeyboardEvent(self.source_ptr(), vk, pressed)) else {
                 return;
             };
             ffi::CGEventSetFlags(ev.as_ptr(), flags);
+            if let Some(ch) = unicode {
+                let mut utf16 = [0u16; 2];
+                let slice = ch.encode_utf16(&mut utf16);
+                ffi::CGEventKeyboardSetUnicodeString(ev.as_ptr(), slice.len(), slice.as_ptr());
+            }
             ffi::CGEventSetIntegerValueField(ev.as_ptr(), ffi::kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
             ffi::CGEventPost(ffi::kCGHIDEventTap, ev.as_ptr());
         }
@@ -525,5 +645,46 @@ mod tests {
         st.axis_v120[0] = -120;
         st.has_axis = true;
         assert_eq!(st.flush_axis_frame(), Some((true, 3, 0)));
+    }
+
+    #[test]
+    fn releasing_modifier_key_clears_xkb_flag_and_modifiers_emits_flags_changed() {
+        let mut st = InjectState::new();
+        // Linux sends Key(LEFTSHIFT, true) then Modifiers(SHIFT)
+        let (f1, _) = st.on_key(evdev::KEY_LEFTSHIFT, true);
+        assert_ne!(f1 & cg_flags::SHIFT, 0);
+        assert!(st.on_modifiers(xkb::SHIFT, 0).is_none()); // already matches last_posted_flags
+
+        // Linux sends Key(LEFTSHIFT, false) BEFORE Modifiers(0) -> flag must clear immediately!
+        let (f2, _) = st.on_key(evdev::KEY_LEFTSHIFT, false);
+        assert_eq!(f2 & cg_flags::SHIFT, 0);
+        assert_eq!(st.xkb_depressed & xkb::SHIFT, 0);
+
+        // Standalone Modifiers(MOD4) change (without Key event) emits flagsChanged!
+        let (vk, f3) = st.on_modifiers(xkb::MOD4, 0).expect("should emit flagsChanged");
+        assert_eq!(vk, mac_vk::KVK_COMMAND);
+        assert_ne!(f3 & cg_flags::COMMAND, 0);
+
+        // Releasing via Modifiers(0) also emits flagsChanged!
+        let (vk2, f4) = st.on_modifiers(0, 0).expect("should emit flagsChanged on release");
+        assert_eq!(vk2, mac_vk::KVK_COMMAND);
+        assert_eq!(f4 & cg_flags::COMMAND, 0);
+    }
+
+    #[test]
+    fn xkb_keymap_overrides_printable_keys_but_not_shortcuts() {
+        let german = b"xkb_keymap { xkb_keycodes \"evdev\" { <AD06> = 29; <AB01> = 52; }; xkb_symbols \"de\" { key <AD06> { [ z, Z ] }; key <AB01> { [ y, Y ] }; }; };";
+        let mut st = InjectState::new();
+        st.set_keymap(german);
+
+        // Plain KEY_Y (evdev 21) -> 'z'
+        let (_, ch) = st.on_key(evdev::KEY_Y, true);
+        assert_eq!(ch, Some('z'));
+        st.on_key(evdev::KEY_Y, false);
+
+        // Cmd+KEY_Y shortcut -> NO unicode override so Cmd+Z/Cmd+Y shortcut works natively
+        st.on_key(evdev::KEY_LEFTMETA, true);
+        let (_, ch_shortcut) = st.on_key(evdev::KEY_Y, true);
+        assert_eq!(ch_shortcut, None);
     }
 }
