@@ -47,6 +47,7 @@ pub struct InjectState {
     pub held_buttons: BTreeSet<u32>,
     pub xkb_depressed: u32,
     pub xkb_locked: u32,
+    pub xkb_group: u32,
     pub last_posted_flags: u64,
     pub xkb_map: Option<XkbKeymap>,
     last_click_btn: Option<u32>,
@@ -240,7 +241,10 @@ impl InjectState {
                 let shift = (flags & cg_flags::SHIFT) != 0;
                 let caps = (flags & cg_flags::ALPHA_SHIFT) != 0;
                 let altgr = (self.xkb_depressed & xkb::MOD5) != 0 || self.held_keys.contains(&evdev::KEY_RIGHTALT);
-                let ch = self.xkb_map.as_ref().and_then(|km| km.lookup(key, shift, caps, altgr));
+                let ch = self
+                    .xkb_map
+                    .as_ref()
+                    .and_then(|km| km.lookup(key, self.xkb_group, shift, caps, altgr));
                 if ch.is_some() && altgr {
                     // Strip Option/Alternate so macOS inserts the exact XKB AltGr glyph
                     // rather than interpreting Option+key locally.
@@ -257,12 +261,13 @@ impl InjectState {
         (flags, unicode)
     }
 
-    /// Update XKB modifier state from `Msg::Modifiers`. Returns `Some((vk, new_flags))`
-    /// when effective `CGEventFlags` changed so `MacInject` emits a `kCGEventFlagsChanged`
-    /// event immediately to macOS apps.
-    pub fn on_modifiers(&mut self, depressed: u32, locked: u32) -> Option<(u16, u64)> {
+    /// Update XKB modifier and active layout group state from `Msg::Modifiers`.
+    /// Returns `Some((vk, new_flags))` when effective `CGEventFlags` changed so
+    /// `MacInject` emits a `kCGEventFlagsChanged` event immediately to macOS apps.
+    pub fn on_modifiers(&mut self, depressed: u32, locked: u32, group: u32) -> Option<(u16, u64)> {
         self.xkb_depressed = depressed;
         self.xkb_locked = locked;
+        self.xkb_group = group;
         let new_flags = self.current_flags(None);
         let diff = new_flags ^ self.last_posted_flags;
         if diff == 0 {
@@ -286,9 +291,8 @@ impl InjectState {
     }
 
     pub fn set_keymap(&mut self, raw: &[u8]) {
-        if !raw.is_empty() {
-            self.xkb_map = XkbKeymap::parse(raw);
-        }
+        self.xkb_map = if raw.is_empty() { None } else { XkbKeymap::parse(raw) };
+        self.xkb_group = 0;
     }
 
     pub fn drain_release(&mut self) -> (Vec<u32>, Vec<u32>) {
@@ -296,6 +300,8 @@ impl InjectState {
         let keys: Vec<u32> = std::mem::take(&mut self.held_keys).into_iter().collect();
         self.xkb_depressed = 0;
         self.xkb_locked = 0;
+        self.xkb_group = 0;
+        self.xkb_map = None;
         self.last_posted_flags = 0;
         self.cursor = None;
         self.axis_source = None;
@@ -427,8 +433,8 @@ impl MacInject {
                 self.post_key(key, pressed);
                 None
             }
-            Msg::Modifiers { depressed, locked, .. } => {
-                if let Some((vk, new_flags)) = self.state.on_modifiers(depressed, locked) {
+            Msg::Modifiers { depressed, locked, group, .. } => {
+                if let Some((vk, new_flags)) = self.state.on_modifiers(depressed, locked, group) {
                     self.post_flags_changed(vk, new_flags);
                 }
                 None
@@ -653,7 +659,7 @@ mod tests {
         // Linux sends Key(LEFTSHIFT, true) then Modifiers(SHIFT)
         let (f1, _) = st.on_key(evdev::KEY_LEFTSHIFT, true);
         assert_ne!(f1 & cg_flags::SHIFT, 0);
-        assert!(st.on_modifiers(xkb::SHIFT, 0).is_none()); // already matches last_posted_flags
+        assert!(st.on_modifiers(xkb::SHIFT, 0, 0).is_none()); // already matches last_posted_flags
 
         // Linux sends Key(LEFTSHIFT, false) BEFORE Modifiers(0) -> flag must clear immediately!
         let (f2, _) = st.on_key(evdev::KEY_LEFTSHIFT, false);
@@ -661,30 +667,47 @@ mod tests {
         assert_eq!(st.xkb_depressed & xkb::SHIFT, 0);
 
         // Standalone Modifiers(MOD4) change (without Key event) emits flagsChanged!
-        let (vk, f3) = st.on_modifiers(xkb::MOD4, 0).expect("should emit flagsChanged");
+        let (vk, f3) = st.on_modifiers(xkb::MOD4, 0, 0).expect("should emit flagsChanged");
         assert_eq!(vk, mac_vk::KVK_COMMAND);
         assert_ne!(f3 & cg_flags::COMMAND, 0);
 
         // Releasing via Modifiers(0) also emits flagsChanged!
-        let (vk2, f4) = st.on_modifiers(0, 0).expect("should emit flagsChanged on release");
+        let (vk2, f4) = st.on_modifiers(0, 0, 0).expect("should emit flagsChanged on release");
         assert_eq!(vk2, mac_vk::KVK_COMMAND);
         assert_eq!(f4 & cg_flags::COMMAND, 0);
     }
 
     #[test]
-    fn xkb_keymap_overrides_printable_keys_but_not_shortcuts() {
-        let german = b"xkb_keymap { xkb_keycodes \"evdev\" { <AD06> = 29; <AB01> = 52; }; xkb_symbols \"de\" { key <AD06> { [ z, Z ] }; key <AB01> { [ y, Y ] }; }; };";
+    fn xkb_keymap_handles_group_switch_shortcuts_and_clears_on_leave_or_empty() {
+        let dual = b"xkb_keymap { xkb_keycodes \"evdev\" { <AD01> = 24; <AC01> = 38; }; xkb_symbols \"us+fr\" { key <AD01> { type[1]= \"ALPHABETIC\", symbols[1]= [ q, Q ], symbols[2]= [ a, A ] }; key <AC01> { symbols[1]= [ a, A ], symbols[2]= [ q, Q ] }; }; };";
         let mut st = InjectState::new();
-        st.set_keymap(german);
+        st.set_keymap(dual);
 
-        // Plain KEY_Y (evdev 21) -> 'z'
-        let (_, ch) = st.on_key(evdev::KEY_Y, true);
-        assert_eq!(ch, Some('z'));
-        st.on_key(evdev::KEY_Y, false);
+        // Group 0 (US): KEY_Q -> 'q', KEY_A -> 'a'
+        assert_eq!(st.on_key(evdev::KEY_Q, true).1, Some('q'));
+        st.on_key(evdev::KEY_Q, false);
 
-        // Cmd+KEY_Y shortcut -> NO unicode override so Cmd+Z/Cmd+Y shortcut works natively
+        // Switch to Group 1 (French AZERTY) via Modifiers -> KEY_Q -> 'a', KEY_A -> 'q'
+        st.on_modifiers(0, 0, 1);
+        assert_eq!(st.on_key(evdev::KEY_Q, true).1, Some('a'));
+        st.on_key(evdev::KEY_Q, false);
+        assert_eq!(st.on_key(evdev::KEY_A, true).1, Some('q'));
+        st.on_key(evdev::KEY_A, false);
+
+        // Cmd+Q shortcut -> NO unicode override so Cmd+Q works natively
         st.on_key(evdev::KEY_LEFTMETA, true);
-        let (_, ch_shortcut) = st.on_key(evdev::KEY_Y, true);
-        assert_eq!(ch_shortcut, None);
+        assert_eq!(st.on_key(evdev::KEY_Q, true).1, None);
+
+        // drain_release (end_controlled) MUST clear stale keymap & group!
+        st.drain_release();
+        assert!(st.xkb_map.is_none());
+        assert_eq!(st.xkb_group, 0);
+
+        // set_keymap(b"") from a subsequent empty-keymap peer MUST also clear!
+        st.set_keymap(dual);
+        assert!(st.xkb_map.is_some());
+        st.set_keymap(b"");
+        assert!(st.xkb_map.is_none());
+        assert_eq!(st.xkb_group, 0);
     }
 }

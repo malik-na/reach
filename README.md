@@ -27,11 +27,10 @@ Install Reach using one of these methods:
   ```
 - **From source**: install into `~/.cargo/bin` (on `PATH`) with `cargo install --path .`, or build locally with `cargo build --release` and run `./target/release/reach`.
 
-> **Gatekeeper note**: Ad-hoc / unnotarized `.dmg` builds (before Apple Developer ID signing and notarization secrets are configured on releases) are quarantined by macOS Gatekeeper on download. Clear the quarantine attribute once before first launch:
+> **Gatekeeper note**: Official tagged GitHub Release `.dmg` builds are Apple Developer ID signed and notarized, so they launch directly under default Gatekeeper settings. If you test a locally built ad-hoc `.dmg` from `packaging/macos/build-dmg.sh` transferred across machines, clear the quarantine attribute once before first launch:
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/Reach.app
 > ```
-> Signed and notarized releases launch directly under default Gatekeeper settings.
 
 1. **Join your Omarchy machine's Circle** (no macOS Remote Login / `sshd` needed):
    ```sh
@@ -64,7 +63,7 @@ Install Reach using one of these methods:
 
 ## Good to know
 
-- Everything goes through Circle's SSH (`IPQoS=ef`). Reach opens no network port of its own, and macOS does **not** need Remote Login (`sshd`) turned on — macOS dials Omarchy outbound and shares keyboard, mouse, and clipboard bidirectionally over that single tunnel.
+- Everything goes through Circle's SSH (`IPQoS=ef`). Reach opens no network port of its own, and macOS does **not** need Remote Login (`sshd`) turned on — macOS dials Omarchy outbound and shares keyboard, mouse, and clipboards up to 256 KiB bidirectionally (plus all macOS -> Omarchy clipboards up to 64 MiB) over Circle SSH. Enable macOS Remote Login (`sshd`) if you also want `>256 KiB` Omarchy -> macOS clipboards to stream over Reach's dedicated clipboard channel without competing with input.
 - Machines sit in one row, left to right.
 - Supports Omarchy (Hyprland / Wayland) and macOS (Apple Silicon CoreGraphics + AppKit).
 

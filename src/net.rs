@@ -34,9 +34,10 @@ const MAX_QUEUED: usize = 10_000;
 /// How long a clipboard may go without getting any further.
 const CLIPBOARD_STALLED: Duration = Duration::from_secs(20);
 /// Upper bound for falling back to the interactive session link when a peer does
-/// not accept inbound SSH for dedicated clipboard channels (keeps key releases
-/// and mouse motion responsive on slow links).
-const INLINE_CLIPBOARD_FALLBACK_MAX: usize = 2 << 20;
+/// not accept inbound SSH for dedicated clipboard channels (256 KiB keeps
+/// typical text and small screenshots working with macOS sshd off while staying
+/// small enough to never stall key releases on slow links).
+const INLINE_CLIPBOARD_FALLBACK_MAX: usize = 256 << 10;
 const DIAL_CHECK_EVERY: Duration = Duration::from_secs(2);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Logging in to the other machine takes a few round trips before Reach answers.
@@ -155,8 +156,8 @@ impl Net {
                     }
                 } else {
                     info!(
-                        "couldn't send {} MiB clipboard to {} without inbound SSH ({e})",
-                        size >> 20,
+                        "couldn't send {} KiB clipboard to {} without inbound SSH ({e})",
+                        size.div_ceil(1024),
                         inner.name(&to)
                     );
                 }
@@ -595,7 +596,7 @@ mod tests {
         wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
         wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
 
-        // a sends a >64 KiB (<= 2 MiB) clipboard to b; dedicated dial fails (sshd off),
+        // a sends a >64 KiB (<= 256 KiB) clipboard to b; dedicated dial fails (sshd off),
         // so it falls back seamlessly to the existing bidirectional session link.
         let payload = vec![0x89u8; crate::clip::SMALL + 4096];
         let entries = crate::proto::Entries::new(vec![("image/png".to_string(), payload)]);
@@ -608,7 +609,7 @@ mod tests {
         let got = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Clipboard { .. })));
         assert!(matches!(got, Event::Net(from, Msg::Clipboard { seq: 7, entries: e, .. }) if from == "key-a" && e == entries));
 
-        // Oversized (> 2 MiB) clipboard is NOT forced onto the interactive session link
+        // Oversized (> 256 KiB) clipboard is NOT forced onto the interactive session link
         // when dedicated dial fails, so key releases and motion are never blocked.
         let huge_size = INLINE_CLIPBOARD_FALLBACK_MAX + 1024;
         let huge_entries = crate::proto::Entries::new(vec![("image/png".to_string(), vec![0u8; huge_size])]);

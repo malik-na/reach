@@ -1,14 +1,15 @@
 //! Minimal pure-Rust XKB keymap text parser for translating forwarded Linux
-//! keyboard layouts (e.g. German QWERTZ, French AZERTY, Colemak) into exact
-//! Unicode characters on macOS via `CGEventKeyboardSetUnicodeString`.
+//! keyboard layouts (e.g. German QWERTZ, French AZERTY, multi-layout groups,
+//! and `libxkbcommon >= 1.11` numeric `symbols[1]` / `type[1]` syntax) into
+//! exact Unicode characters on macOS via `CGEventKeyboardSetUnicodeString`.
 
 use std::collections::HashMap;
 
-/// Parsed XKB keymap mapping raw Linux `evdev` keycodes to up to 4 shift/AltGr
-/// levels: `[base, Shift, AltGr, Shift+AltGr]`.
+/// Parsed XKB keymap mapping raw Linux `evdev` keycodes to per-group level
+/// tables (`groups[group_idx] = [base, Shift, AltGr, Shift+AltGr]`).
 #[derive(Debug, Default, Clone)]
 pub struct XkbKeymap {
-    levels: HashMap<u32, [Option<char>; 4]>,
+    levels: HashMap<u32, Vec<[Option<char>; 4]>>,
 }
 
 impl XkbKeymap {
@@ -27,17 +28,25 @@ impl XkbKeymap {
         }
 
         let levels = parse_xkb_symbols(text, &keycodes);
-        if levels.is_empty() {
-            None
-        } else {
-            Some(Self { levels })
-        }
+        if levels.is_empty() { None } else { Some(Self { levels }) }
     }
 
     /// Look up the printable Unicode character for a raw Linux `evdev` keycode
-    /// under the active Shift, Caps Lock, and AltGr (Mod5) modifier state.
-    pub fn lookup(&self, evdev_code: u32, shift: bool, caps_lock: bool, altgr: bool) -> Option<char> {
-        let syms = self.levels.get(&evdev_code)?;
+    /// under the active XKB layout `group` and Shift / Caps Lock / AltGr state.
+    pub fn lookup(
+        &self,
+        evdev_code: u32,
+        group: u32,
+        shift: bool,
+        caps_lock: bool,
+        altgr: bool,
+    ) -> Option<char> {
+        let groups = self.levels.get(&evdev_code)?;
+        let syms = groups
+            .get(group as usize)
+            .filter(|g| g.iter().any(Option::is_some))
+            .or_else(|| groups.first())?;
+
         let base_idx = if altgr { 2 } else { 0 };
         let base_ch = syms[base_idx];
         let shifted_ch = syms[base_idx + 1];
@@ -133,8 +142,8 @@ fn parse_xkb_keycodes(text: &str) -> HashMap<String, u32> {
     map
 }
 
-/// Parse `key <NAME> { ... [ sym0, sym1, sym2, sym3 ] ... };` in `xkb_symbols`.
-fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32, [Option<char>; 4]> {
+/// Parse `key <NAME> { ... };` blocks in `xkb_symbols` into per-group levels.
+fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32, Vec<[Option<char>; 4]>> {
     let mut out = HashMap::new();
     let Some(section) = extract_section(text, "xkb_symbols") else {
         return out;
@@ -158,11 +167,13 @@ fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32
         let Some(open) = after_name.find('{') else { break };
         let body_start = open + 1;
         let mut depth = 1usize;
+        let mut in_quotes = false;
         let mut close = None;
         for (idx, b) in after_name[body_start..].bytes().enumerate() {
             match b {
-                b'{' => depth += 1,
-                b'}' => {
+                b'"' => in_quotes = !in_quotes,
+                b'{' if !in_quotes => depth += 1,
+                b'}' if !in_quotes => {
                     depth -= 1;
                     if depth == 0 {
                         close = Some(body_start + idx);
@@ -175,15 +186,10 @@ fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32
         let Some(close_idx) = close else { break };
         let body = &after_name[body_start..close_idx];
 
-        if let Some(&evdev_code) = keycodes.get(name)
-            && let Some(bracket_inner) = extract_group1_symbols(body)
-        {
-            let mut arr = [None; 4];
-            for (slot, tok) in bracket_inner.split(',').take(4).enumerate() {
-                arr[slot] = keysym_to_char(tok.trim());
-            }
-            if arr.iter().any(Option::is_some) {
-                out.insert(evdev_code, arr);
+        if let Some(&evdev_code) = keycodes.get(name) {
+            let groups = extract_group_symbols(body);
+            if groups.iter().any(|g| g.iter().any(Option::is_some)) {
+                out.insert(evdev_code, groups);
             }
         }
 
@@ -193,18 +199,120 @@ fn parse_xkb_symbols(text: &str, keycodes: &HashMap<String, u32>) -> HashMap<u32
     out
 }
 
-/// Extract the first group's `[ sym0, sym1, ... ]` list inside a `key <NAME> { ... }` body.
-fn extract_group1_symbols(body: &str) -> Option<&str> {
-    let search = if let Some(pos) = body.find("symbols[Group1]") {
-        &body[pos + "symbols[Group1]".len()..]
-    } else if let Some(pos) = body.find("symbols[group1]") {
-        &body[pos + "symbols[group1]".len()..]
-    } else {
-        body
-    };
-    let open = search.find('[')?;
-    let close = search[open + 1..].find(']')?;
-    Some(&search[open + 1..open + 1 + close])
+/// Parse a 1-indexed XKB group selector (`Group1`, `group2`, `1`, `2`, ...) into
+/// a 0-indexed group slot.
+fn parse_group_index(selector: &str) -> Option<usize> {
+    let trimmed = selector.trim();
+    let digits = trimmed
+        .strip_prefix("Group")
+        .or_else(|| trimmed.strip_prefix("group"))
+        .unwrap_or(trimmed);
+    let n = digits.parse::<usize>().ok()?;
+    (1..=8).contains(&n).then_some(n - 1)
+}
+
+fn parse_symbol_list(inner: &str) -> [Option<char>; 4] {
+    let mut arr = [None; 4];
+    for (slot, tok) in inner.split(',').take(4).enumerate() {
+        arr[slot] = keysym_to_char(tok.trim());
+    }
+    arr
+}
+
+/// Extract all layout groups from a `key <NAME> { ... }` body.
+///
+/// Supports:
+/// - Explicit `symbols[GroupN]= [ ... ]` (classic libxkbcommon)
+/// - Explicit `symbols[N]= [ ... ]` (`libxkbcommon >= 1.11` numeric groups)
+/// - Compact `{ [ a, A ] }` / `{ [ a, A ], [ q, Q ] }` / `{ type= "...", [ a, A ] }`
+///
+/// Never misparses `type[1]= ...` or `actions[1]= ...` brackets as keysyms.
+fn extract_group_symbols(body: &str) -> Vec<[Option<char>; 4]> {
+    let mut groups: Vec<[Option<char>; 4]> = Vec::new();
+    let mut saw_explicit_symbols = false;
+
+    // 1. Scan for all explicit `symbols[<group>] = [ ... ]` clauses.
+    let lower = body.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("symbols[") {
+        let sym_start = pos + rel;
+        // Ensure `symbols[` is a word boundary (not part of another identifier).
+        if sym_start > 0 {
+            let prev = body.as_bytes()[sym_start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                pos = sym_start + 8;
+                continue;
+            }
+        }
+        saw_explicit_symbols = true;
+        let sel_start = sym_start + 8;
+        let Some(sel_end_rel) = body[sel_start..].find(']') else { break };
+        let sel_str = &body[sel_start..sel_start + sel_end_rel];
+        let after_sel = &body[sel_start + sel_end_rel + 1..];
+        let trimmed_eq = after_sel.trim_start();
+        let Some(after_eq) = trimmed_eq.strip_prefix('=') else {
+            pos = sel_start + sel_end_rel + 1;
+            continue;
+        };
+        let trimmed_open = after_eq.trim_start();
+        let Some(after_open) = trimmed_open.strip_prefix('[') else {
+            pos = sel_start + sel_end_rel + 1;
+            continue;
+        };
+        let Some(close_rel) = after_open.find(']') else { break };
+        let list_inner = &after_open[..close_rel];
+
+        if let Some(group_idx) = parse_group_index(sel_str) {
+            if groups.len() <= group_idx {
+                groups.resize(group_idx + 1, [None; 4]);
+            }
+            groups[group_idx] = parse_symbol_list(list_inner);
+        }
+
+        let consumed = (after_open.as_ptr() as usize - body.as_ptr() as usize) + close_rel + 1;
+        pos = consumed;
+    }
+
+    if saw_explicit_symbols {
+        return groups;
+    }
+
+    // 2. Compact syntax (no `symbols[...]` clauses): only accept `[ ... ]` blocks
+    //    that are NOT subscripted onto an identifier (like `type[1]` or `actions[1]`)
+    //    and are not the RHS of `actions=...` / `vmods=...`.
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
+            b'[' if !in_quotes => {
+                // Skip identifier subscripts such as `type[1]`, `actions[Group1]`, etc.
+                let is_subscript = i > 0 && {
+                    let prev = bytes[i - 1];
+                    prev.is_ascii_alphanumeric() || prev == b'_'
+                };
+                // Skip `actions = [ ... ]` blocks (e.g., SetMods/LockGroup).
+                let before = body[..i].trim_end();
+                let is_non_symbol_rhs = before.ends_with('=');
+                if let Some(close_rel) = body[i + 1..].find(']') {
+                    if !is_subscript && !is_non_symbol_rhs {
+                        let inner = &body[i + 1..i + 1 + close_rel];
+                        groups.push(parse_symbol_list(inner));
+                    }
+                    i += close_rel + 2;
+                } else {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    groups
 }
 
 /// Convert an X11/XKB keysym name into its Unicode `char` if printable.
@@ -230,9 +338,15 @@ pub fn keysym_to_char(sym: &str) -> Option<char> {
     }
     if let Some(hex) = sym.strip_prefix("0x").or_else(|| sym.strip_prefix("0X"))
         && let Ok(val) = u32::from_str_radix(hex, 16)
-        && (0x0100_0000..=0x0110_FFFF).contains(&val)
     {
-        return char::from_u32(val - 0x0100_0000).filter(|c| !c.is_control());
+        if (0x0100_0000..=0x0110_FFFF).contains(&val) {
+            return char::from_u32(val - 0x0100_0000).filter(|c| !c.is_control());
+        }
+        // Standard X11 ASCII, Latin-1, and EuroSign hex keysyms emitted by libxkbcommon >= 1.11.
+        if (0x0020..=0x007E).contains(&val) || (0x00A0..=0x00FF).contains(&val) || val == 0x20AC {
+            return char::from_u32(val);
+        }
+        return None;
     }
 
     // Standard X11 printable keysym names (ASCII punctuation + common Latin-1/Euro)
@@ -397,28 +511,86 @@ xkb_keymap {
 };
 "#;
 
+    const LIBXKBCOMMON_1_11_MULTI_LAYOUT: &str = r#"
+xkb_keymap {
+    xkb_keycodes "evdev+aliases(qwerty)" {
+        <AE11> = 20;
+        <AD01> = 24;
+        <AC01> = 38;
+        <SPCE> = 65;
+    };
+    xkb_symbols "pc+us+fr:2+inet(evdev)" {
+        key <AE11> {
+            type[1]= "FOUR_LEVEL_PLUS_LOCK",
+            symbols[1]= [ ssharp, question, backslash, questiondown, U1E9E ]
+        };
+        key <AD01> {
+            type[1]= "ALPHABETIC",
+            type[2]= "ALPHABETIC",
+            symbols[1]= [ q, Q ],
+            symbols[2]= [ a, A ]
+        };
+        key <AC01> {
+            type[1]= "ALPHABETIC",
+            type[2]= "ALPHABETIC",
+            symbols[1]= [ a, A ],
+            symbols[2]= [ q, Q ]
+        };
+        key <SPCE> {
+            type[1]= "ONE_LEVEL",
+            symbols[1]= [ space ]
+        };
+    };
+};
+"#;
+
     #[test]
     fn parses_german_qwertz_layout_and_maps_z_y_umlauts_and_altgr() {
         let km = XkbKeymap::parse(GERMAN_QWERTZ_KEYMAP.as_bytes()).expect("should parse German keymap");
 
-        // Physical US 'Y' position (evdev 21, XKB 29 = <AD06>) types 'z'/'Z' on German QWERTZ
-        assert_eq!(km.lookup(evdev::KEY_Y, false, false, false), Some('z'));
-        assert_eq!(km.lookup(evdev::KEY_Y, true, false, false), Some('Z'));
-        assert_eq!(km.lookup(evdev::KEY_Y, false, true, false), Some('Z')); // Caps Lock
+        assert_eq!(km.lookup(evdev::KEY_Y, 0, false, false, false), Some('z'));
+        assert_eq!(km.lookup(evdev::KEY_Y, 0, true, false, false), Some('Z'));
+        assert_eq!(km.lookup(evdev::KEY_Y, 0, false, true, false), Some('Z'));
 
-        // Physical US 'Z' position (evdev 44, XKB 52 = <AB01>) types 'y'/'Y' on German QWERTZ
-        assert_eq!(km.lookup(evdev::KEY_Z, false, false, false), Some('y'));
-        assert_eq!(km.lookup(evdev::KEY_Z, true, false, false), Some('Y'));
-        // AltGr+Shift on <AB01> uses explicit U203A Unicode keysym
-        assert_eq!(km.lookup(evdev::KEY_Z, true, false, true), Some('\u{203A}'));
+        assert_eq!(km.lookup(evdev::KEY_Z, 0, false, false, false), Some('y'));
+        assert_eq!(km.lookup(evdev::KEY_Z, 0, true, false, false), Some('Y'));
+        assert_eq!(km.lookup(evdev::KEY_Z, 0, true, false, true), Some('\u{203A}'));
 
-        // German umlaut ü / Ü on <AD11> (evdev 26 = KEY_LEFTBRACE)
-        assert_eq!(km.lookup(evdev::KEY_LEFTBRACE, false, false, false), Some('ü'));
-        assert_eq!(km.lookup(evdev::KEY_LEFTBRACE, true, false, false), Some('Ü'));
+        assert_eq!(km.lookup(evdev::KEY_LEFTBRACE, 0, false, false, false), Some('ü'));
+        assert_eq!(km.lookup(evdev::KEY_LEFTBRACE, 0, true, false, false), Some('Ü'));
 
-        // AltGr+Q -> '@', AltGr+E -> '€'
-        assert_eq!(km.lookup(evdev::KEY_Q, false, false, true), Some('@'));
-        assert_eq!(km.lookup(evdev::KEY_E, false, false, true), Some('€'));
+        assert_eq!(km.lookup(evdev::KEY_Q, 0, false, false, true), Some('@'));
+        assert_eq!(km.lookup(evdev::KEY_E, 0, false, false, true), Some('€'));
+    }
+
+    #[test]
+    fn parses_libxkbcommon_1_11_numeric_symbols_and_switches_groups() {
+        let km = XkbKeymap::parse(LIBXKBCOMMON_1_11_MULTI_LAYOUT.as_bytes())
+            .expect("should parse libxkbcommon >= 1.11 numeric keymap");
+
+        // Must NOT misread `type[1]` as keysym '1'!
+        assert_eq!(km.lookup(evdev::KEY_MINUS, 0, false, false, false), Some('ß'));
+        assert_eq!(km.lookup(evdev::KEY_MINUS, 0, true, false, false), Some('?'));
+        assert_eq!(km.lookup(evdev::KEY_MINUS, 0, false, false, true), Some('\\'));
+
+        // Group 0 = US (`q`/`a`), Group 1 = French AZERTY (`a`/`q`)
+        assert_eq!(km.lookup(evdev::KEY_Q, 0, false, false, false), Some('q'));
+        assert_eq!(km.lookup(evdev::KEY_A, 0, false, false, false), Some('a'));
+        assert_eq!(km.lookup(evdev::KEY_Q, 1, false, false, false), Some('a'));
+        assert_eq!(km.lookup(evdev::KEY_Q, 1, true, false, false), Some('A'));
+        assert_eq!(km.lookup(evdev::KEY_A, 1, false, false, false), Some('q'));
+        assert_eq!(km.lookup(evdev::KEY_A, 1, true, false, false), Some('Q'));
+
+        // Key with only group 0 falls back cleanly when group 1 is active
+        assert_eq!(km.lookup(evdev::KEY_SPACE, 1, false, false, false), Some(' '));
+
+        // Real libxkbcommon 1.13.3 ASCII/Latin-1/Euro hex keysyms (`0x31`, `0x21`, `0x26`, `0xb9`, `0xa1`, `0x20ac`)
+        assert_eq!(keysym_to_char("0x31"), Some('1'));
+        assert_eq!(keysym_to_char("0x21"), Some('!'));
+        assert_eq!(keysym_to_char("0x26"), Some('&'));
+        assert_eq!(keysym_to_char("0xb9"), Some('¹'));
+        assert_eq!(keysym_to_char("0xa1"), Some('¡'));
+        assert_eq!(keysym_to_char("0x20ac"), Some('€'));
     }
 
     #[test]
