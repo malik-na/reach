@@ -23,6 +23,12 @@ use rustix::fs::{FlockOperation, OFlags, fcntl_setfl, flock};
 const RETRY_EVERY: Duration = Duration::from_secs(15);
 /// Reaching a machine and logging in to it takes longer than a TCP connect.
 const SSH_CONNECT_SECONDS: u32 = 5;
+/// Remote SSH commands wrap `reach accept` in POSIX `sh -c` with common macOS
+/// install directories appended to `PATH` so non-interactive SSH sessions (which
+/// skip login profiles like `~/.zprofile` and work across bash/zsh/fish) still
+/// find Homebrew, Cargo, `/usr/local/bin`, or `Reach.app` installs.
+const ACCEPT_CMD: &str = "/bin/sh -c 'PATH=\"${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:/Applications/Reach.app/Contents/MacOS\" exec reach accept'";
+const ACCEPT_CHECK_CMD: &str = "/bin/sh -c 'PATH=\"${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:/Applications/Reach.app/Contents/MacOS\" exec reach accept --check'";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ring {
@@ -89,7 +95,7 @@ impl Carrier for Circle {
         listen_at(&socket_path())
     }
     fn connect(&self, machine: &str) -> io::Result<Tunnel> {
-        tunnel(ssh(machine, "reach accept"))
+        tunnel(ssh(machine, ACCEPT_CMD))
     }
     fn retry_every(&self) -> Duration {
         RETRY_EVERY
@@ -284,7 +290,7 @@ impl Tunnel {
 
 /// Whether Reach answers on another machine, without connecting to it for real.
 pub fn check(machine: &str) -> Result<(), String> {
-    let out = ssh(machine, "reach accept --check").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let out = ssh(machine, ACCEPT_CHECK_CMD).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(());
     }
@@ -1226,6 +1232,34 @@ mod tests {
         let mut failed = tunnel(sh).unwrap();
         let error = failed.stream.read_exact(&mut back).unwrap_err();
         assert_eq!(failed.fail(error).to_string(), "Permission denied (publickey).");
+    }
+
+    #[test]
+    fn accept_remote_command_finds_reach_on_non_interactive_ssh_path() {
+        let dir = std::env::temp_dir().join(format!("reach-ssh-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cargo_bin = dir.join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let fake_reach = cargo_bin.join("reach");
+        std::fs::write(&fake_reach, "#!/bin/sh\nprintf '%s' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&fake_reach, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (cmd, expected) in [(ACCEPT_CMD, "accept"), (ACCEPT_CHECK_CMD, "accept --check")] {
+            assert!(cmd.contains("/opt/homebrew/bin"));
+            assert!(cmd.contains("/usr/local/bin"));
+            assert!(cmd.contains("$HOME/.cargo/bin"));
+            assert!(cmd.contains("/Applications/Reach.app/Contents/MacOS"));
+            let out = Command::new("/bin/sh")
+                .args(["-c", cmd])
+                .env("HOME", &dir)
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
