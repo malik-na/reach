@@ -1,8 +1,10 @@
 # Reach
 
-One keyboard and mouse across your Omarchy machines. Push the cursor off the edge of one screen and it carries on onto the next machine. Your keyboard and clipboard follow along.
+One keyboard and mouse across your Omarchy and macOS machines. Push the cursor off the edge of one screen and it carries on onto the next machine. Your keyboard and clipboard follow along.
 
 ## Setup
+
+### Omarchy (Linux)
 
 Reach comes with Omarchy and works between the machines in your Circle. Put them in the order they sit on your desk, on any one of them, and the others follow:
 
@@ -11,28 +13,53 @@ omarchy circle add laptop
 reach arrange laptop desktop
 ```
 
+### macOS (Apple Silicon)
+
+Install `Reach.app` (via Homebrew Cask or `.dmg`) or build from source with `cargo build --release`.
+
+1. **Join your Omarchy machine's Circle** (no macOS Remote Login / `sshd` needed):
+   ```sh
+   reach join <user>@<omarchy-host>
+   ```
+2. **Arrange your machines left to right** (on either machine — the other syncs automatically):
+   ```sh
+   reach arrange <mac-name> <omarchy-name>
+   ```
+3. **Grant macOS Accessibility & Input Monitoring permissions**:
+   ```sh
+   reach permissions
+   reach check
+   ```
+4. **Run at login** (or run `reach` in the foreground):
+   ```sh
+   reach service install
+   reach service status
+   ```
+
 ## Using it
 
 - Move the cursor off a screen edge that has a machine next to it, and keep going. Walk it back the same way.
-- Text, images and copied files' paths come along on the clipboard. Passwords copied from a password manager stay where they are.
-- Stuck? Hold left Ctrl + Shift + Alt + Super to pull input back to the machine whose keyboard you're using.
+- Text, images (including macOS TIFF screenshots converted to PNG), and copied files' paths come along on the clipboard. Passwords copied from a password manager stay where they are.
+- Stuck? Hold left **Ctrl + Shift + Alt + Super/Cmd** to pull input back to the machine whose keyboard you're using.
 
-`reach check` shows which edge leads where and whether each machine can be reached. `reach arrange` with no names clears the row.
+`reach check` shows which edge leads where, Circle connectivity, and platform readiness. `reach arrange` with no names clears the row.
 
 ## Good to know
 
-- Everything goes through Circle's SSH. Reach opens no port of its own.
+- Everything goes through Circle's SSH (`IPQoS=ef`). Reach opens no network port of its own, and macOS does **not** need Remote Login (`sshd`) turned on — macOS dials Omarchy outbound and shares keyboard, mouse, and clipboard bidirectionally over that single tunnel.
 - Machines sit in one row, left to right.
-- It needs Hyprland.
+- Supports Omarchy (Hyprland / Wayland) and macOS (Apple Silicon CoreGraphics + AppKit).
 
-## Building it
+## Building & Packaging
 
 ```sh
 cargo build --release
 cargo test
 ```
 
-Run it with `REACH_DEBUG=1` for detailed logs. The code's comments explain how it works, starting in `src/wl.rs` and `src/core.rs`.
+On macOS, build `Reach.app` and a `.dmg` with `packaging/macos/build-app.sh` and `packaging/macos/build-dmg.sh`.
+
+Run with `REACH_DEBUG=1` for detailed logs. The code's comments explain how it works, starting in `src/wl.rs`, `src/macos/mod.rs`, and `src/core.rs`.
 
 ## License
 
