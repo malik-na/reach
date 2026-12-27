@@ -301,6 +301,11 @@ impl MacApp {
                     info!("input now goes to {}", self.config.name(to));
                     // Sending empty keymap tells stock Omarchy `reach` to use its own Hyprland XKB layout.
                     self.send(to, Msg::Enter { session: *session, side: *side, y: *y, keymap: vec![] });
+                    // Immediately sync any modifiers already held during the edge crossing (e.g. Shift).
+                    let mods = self.capture.current_modifiers_msg();
+                    if matches!(mods, Msg::Modifiers { depressed, locked, .. } if depressed != 0 || locked != 0) {
+                        self.send(to, mods);
+                    }
                 }
                 Action::BeginControlled { .. } => {
                     self.capture.set_controlled(true);

@@ -5,6 +5,7 @@
 //! cursor hiding, 1:1 `CGDisplayHideCursor`/`CGDisplayShowCursor` pairing, and
 //! in-tap emergency release hotkey (`Left Ctrl+Shift+Alt+Cmd`).
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::core::Side;
 use crate::macos::ffi;
 use crate::macos::keys::{
-    ModifierCaptureState, SYNTHETIC_EVENT_TAG, encode_macos_scroll, macos_button_to_evdev, macos_to_evdev,
+    ModifierCaptureState, SYNTHETIC_EVENT_TAG, ScrollGestureTracker, macos_button_to_evdev, macos_to_evdev,
 };
 use crate::macos::topology::{Point, VirtualDesktop};
 use crate::proto::Msg;
@@ -49,9 +50,60 @@ impl LocalTx {
     }
 }
 
+/// Tracks local vs captured mouse buttons so:
+/// 1. Local drags hitting a screen edge never trigger a crossing mid-drag.
+/// 2. Orphan `MouseUp` events for buttons pressed locally before capture pass
+///    straight through to macOS instead of being swallowed.
+#[derive(Debug, Default)]
+pub struct ButtonCaptureGate {
+    local_held: BTreeSet<u32>,
+    captured_held: BTreeSet<u32>,
+}
+
+impl ButtonCaptureGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset_captured(&mut self) {
+        self.captured_held.clear();
+    }
+
+    pub fn has_local_drag(&self) -> bool {
+        !self.local_held.is_empty()
+    }
+
+    /// Record a button event when NOT capturing; always passes through locally.
+    pub fn on_local_button(&mut self, button: u32, pressed: bool) {
+        if pressed {
+            self.local_held.insert(button);
+        } else {
+            self.local_held.remove(&button);
+        }
+    }
+
+    /// Handle a button event while capturing. Returns `true` if the event should
+    /// be forwarded to the remote peer and swallowed locally, or `false` if it
+    /// is an orphan `MouseUp` for a pre-capture local press that must pass
+    /// through to macOS.
+    pub fn on_captured_button(&mut self, button: u32, pressed: bool) -> bool {
+        if pressed {
+            self.captured_held.insert(button);
+            true
+        } else if self.captured_held.remove(&button) {
+            true
+        } else {
+            self.local_held.remove(&button);
+            false
+        }
+    }
+}
+
 struct TapInner {
     active_edges: Vec<Side>,
     modifiers: ModifierCaptureState,
+    scroll_gesture: ScrollGestureTracker,
+    buttons: ButtonCaptureGate,
     last_edge_hit: Option<Instant>,
     desktop: VirtualDesktop,
     desktop_refreshed: Instant,
@@ -79,10 +131,13 @@ impl SharedTap {
     }
 
     fn start_capture(&self) {
+        let live_flags = unsafe { ffi::CGEventSourceFlagsState(ffi::kCGEventSourceStateCombinedSessionState) };
         let anchor = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             Self::refresh_desktop_locked(&mut inner, true);
-            inner.modifiers.reset();
+            inner.modifiers.seed_from_flags(live_flags);
+            inner.scroll_gesture.reset();
+            inner.buttons.reset_captured();
             inner.desktop.safe_anchor()
         };
 
@@ -126,6 +181,8 @@ impl SharedTap {
         let warp_point = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.modifiers.reset();
+            inner.scroll_gesture.reset();
+            inner.buttons.reset_captured();
             inner.last_edge_hit = Some(Instant::now());
             warp.map(|(side, y)| {
                 Self::refresh_desktop_locked(&mut inner, true);
@@ -197,24 +254,33 @@ impl SharedTap {
                     return event;
                 }
 
+                // Never cross to a remote peer while dragging locally on macOS.
+                if any_local_mouse_button_down() {
+                    return event;
+                }
+
                 let loc = unsafe { ffi::CGEventGetLocation(event) };
                 let point = Point::new(loc.x, loc.y);
                 let hit = {
                     let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    Self::refresh_desktop_locked(&mut inner, false);
-                    let rate_ok = inner.last_edge_hit.is_none_or(|t| t.elapsed() >= EDGE_HIT_MIN_INTERVAL);
-                    if !rate_ok || inner.active_edges.is_empty() {
+                    if inner.buttons.has_local_drag() {
                         None
                     } else {
-                        let found = inner
-                            .active_edges
-                            .iter()
-                            .copied()
-                            .find_map(|side| inner.desktop.hit_edge(point, dx, side, EDGE_TOLERANCE_PX).map(|y| (side, y)));
-                        if found.is_some() {
-                            inner.last_edge_hit = Some(Instant::now());
+                        Self::refresh_desktop_locked(&mut inner, false);
+                        let rate_ok = inner.last_edge_hit.is_none_or(|t| t.elapsed() >= EDGE_HIT_MIN_INTERVAL);
+                        if !rate_ok || inner.active_edges.is_empty() {
+                            None
+                        } else {
+                            let found = inner
+                                .active_edges
+                                .iter()
+                                .copied()
+                                .find_map(|side| inner.desktop.hit_edge(point, dx, side, EDGE_TOLERANCE_PX).map(|y| (side, y)));
+                            if found.is_some() {
+                                inner.last_edge_hit = Some(Instant::now());
+                            }
+                            found
                         }
-                        found
                     }
                 };
                 if let Some((side, y)) = hit {
@@ -229,9 +295,6 @@ impl SharedTap {
             | ffi::kCGEventRightMouseUp
             | ffi::kCGEventOtherMouseDown
             | ffi::kCGEventOtherMouseUp => {
-                if !capturing {
-                    return event;
-                }
                 let (button, pressed) = match event_type {
                     ffi::kCGEventLeftMouseDown => (macos_button_to_evdev(0), true),
                     ffi::kCGEventLeftMouseUp => (macos_button_to_evdev(0), false),
@@ -247,6 +310,20 @@ impl SharedTap {
                     }
                     _ => unreachable!(),
                 };
+                if !capturing {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.buttons.on_local_button(button, pressed);
+                    return event;
+                }
+                let forward = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.buttons.on_captured_button(button, pressed)
+                };
+                if !forward {
+                    // Orphan MouseUp for a button pressed locally before capture:
+                    // let macOS receive it so the local drag does not stick.
+                    return event;
+                }
                 // Per Reach wire spec: every Button MUST be followed by Msg::Frame.
                 self.tx.send(LocalEvent::Input(vec![Msg::Button { button, pressed }, Msg::Frame]));
                 ptr::null_mut()
@@ -263,8 +340,23 @@ impl SharedTap {
                 let fp2 = unsafe { ffi::CGEventGetDoubleValueField(event, ffi::kCGScrollWheelEventFixedPtDeltaAxis2) };
                 let l1 = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventDeltaAxis1) };
                 let l2 = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventDeltaAxis2) };
+                let scroll_phase = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventScrollPhase) };
+                let momentum_phase = unsafe { ffi::CGEventGetIntegerValueField(event, ffi::kCGScrollWheelEventMomentumPhase) };
 
-                let msgs = encode_macos_scroll(is_cont, pt1, pt2, fp1, fp2, l1, l2);
+                let msgs = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.scroll_gesture.encode(
+                        is_cont,
+                        pt1,
+                        pt2,
+                        fp1,
+                        fp2,
+                        l1,
+                        l2,
+                        scroll_phase,
+                        momentum_phase,
+                    )
+                };
                 if !msgs.is_empty() {
                     self.tx.send(LocalEvent::Input(msgs));
                 }
@@ -323,6 +415,17 @@ impl SharedTap {
             _ => event,
         }
     }
+}
+
+fn any_local_mouse_button_down() -> bool {
+    unsafe {
+        for btn in 0..5u32 {
+            if ffi::CGEventSourceButtonState(ffi::kCGEventSourceStateCombinedSessionState, btn) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn read_mouse_deltas(event: ffi::CGEventRef) -> (f64, f64) {
@@ -391,6 +494,8 @@ impl MacCapture {
             inner: Mutex::new(TapInner {
                 active_edges,
                 modifiers: ModifierCaptureState::new(),
+                scroll_gesture: ScrollGestureTracker::new(),
+                buttons: ButtonCaptureGate::new(),
                 last_edge_hit: None,
                 desktop,
                 desktop_refreshed: Instant::now(),
@@ -498,6 +603,12 @@ impl MacCapture {
         self.shared.start_capture();
     }
 
+    /// Return the current XKB modifier state seeded/tracked in the capture tap.
+    pub fn current_modifiers_msg(&self) -> Msg {
+        let inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.modifiers.xkb_modifiers_msg()
+    }
+
     pub fn stop_capture(&self, warp: Option<(Side, f32)>) {
         self.shared.restore_local(warp);
     }
@@ -563,6 +674,27 @@ mod tests {
             }
             assert_ne!(unsafe { ffi::CGCursorIsVisible() }, 0, "visible on cycle {cycle}");
         }
+    }
+
+    #[test]
+    fn button_gate_blocks_mid_drag_edge_and_passes_orphan_mouse_up() {
+        use crate::macos::keys::btn;
+        let mut gate = ButtonCaptureGate::new();
+        assert!(!gate.has_local_drag());
+
+        // Local drag starts -> blocks edge crossing
+        gate.on_local_button(btn::BTN_LEFT, true);
+        assert!(gate.has_local_drag());
+
+        // If capture somehow starts while left button was pressed locally,
+        // the orphan MouseUp MUST NOT be swallowed or forwarded!
+        gate.reset_captured();
+        assert!(!gate.on_captured_button(btn::BTN_LEFT, false));
+        assert!(!gate.has_local_drag());
+
+        // Normal press & release while capturing ARE forwarded & swallowed
+        assert!(gate.on_captured_button(btn::BTN_RIGHT, true));
+        assert!(gate.on_captured_button(btn::BTN_RIGHT, false));
     }
 
     #[test]

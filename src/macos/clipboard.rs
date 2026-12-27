@@ -1,9 +1,12 @@
 //! Native macOS AppKit `NSPasteboard` + `ImageIO` clipboard integration for Reach.
 //!
 //! Speaks `omacom/reach`'s exact MIME whitelist (`text/plain;charset=utf-8`,
-//! `image/png`, `text/html`), converts macOS `public.tiff` images to PNG via
-//! `ImageIO` (skipping Finder file-icon TIFFs), filters password-manager UTIs,
-//! and tracks `changeCount` + `Tag` under a shared mutex to prevent echo loops.
+//! `image/png`, `image/jpeg`, `text/html`, `text/uri-list`,
+//! `x-special/gnome-copied-files`), converts macOS `public.tiff` images to PNG
+//! via `ImageIO` (skipping Finder file-icon TIFFs while forwarding copied file
+//! paths), filters password-manager UTIs, never clears `NSPasteboard` on
+//! unsupported remote payloads, and tracks `changeCount` + `Tag` under a shared
+//! mutex to prevent echo loops.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -37,20 +40,48 @@ pub fn is_concealed_or_transient<S: AsRef<str>>(types: &[S]) -> bool {
 /// Which formats to read from `NSPasteboard` for Reach's MIME whitelist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadPlan {
+    FileUrls,
     Png,
+    Jpeg,
     TiffToPng,
     TextUtf8,
     Html,
 }
 
+/// Which macOS UTI to write when applying a remote Reach clipboard payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteUti {
+    Utf8PlainText,
+    Png,
+    Jpeg,
+    Html,
+}
+
+impl WriteUti {
+    fn as_cstr(self) -> &'static CStr {
+        match self {
+            WriteUti::Utf8PlainText => c"public.utf8-plain-text",
+            WriteUti::Png => c"public.png",
+            WriteUti::Jpeg => c"public.jpeg",
+            WriteUti::Html => c"public.html",
+        }
+    }
+}
+
 /// Choose which representations to extract from macOS `NSPasteboard.types`.
-/// Respects privacy markers and avoids copying Finder's file-icon TIFF.
+/// Respects privacy markers, forwards Finder copied file URLs/paths, and
+/// avoids copying Finder's file-icon TIFF.
 pub fn plan_pasteboard_reads<S: AsRef<str>>(types: &[S]) -> Vec<ReadPlan> {
     if is_concealed_or_transient(types) {
         return Vec::new();
     }
     let has = |needle: &str| types.iter().any(|t| t.as_ref() == needle);
     let mut plan = Vec::new();
+
+    let has_file_url = has("public.file-url") || has("NSFilenamesPboardType");
+    if has_file_url {
+        plan.push(ReadPlan::FileUrls);
+    }
 
     if has("public.utf8-plain-text") || has("NSStringPboardType") {
         plan.push(ReadPlan::TextUtf8);
@@ -60,13 +91,139 @@ pub fn plan_pasteboard_reads<S: AsRef<str>>(types: &[S]) -> Vec<ReadPlan> {
     }
     if has("public.png") {
         plan.push(ReadPlan::Png);
-    } else {
-        let has_file_url = has("public.file-url") || has("NSFilenamesPboardType");
-        if !has_file_url && (has("public.tiff") || has("NeXT TIFF v4.0 pasteboard type")) {
-            plan.push(ReadPlan::TiffToPng);
-        }
+    } else if has("public.jpeg") {
+        plan.push(ReadPlan::Jpeg);
+    } else if !has_file_url && (has("public.tiff") || has("NeXT TIFF v4.0 pasteboard type")) {
+        plan.push(ReadPlan::TiffToPng);
     }
     plan
+}
+
+/// Percent-decode a single URI string (e.g. `file:///Users/me/My%20File.txt`).
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a POSIX path into a `file://` URI for `text/uri-list`.
+pub fn path_to_file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(*b as char);
+            }
+            byte => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Parse `text/uri-list` or `x-special/gnome-copied-files` bytes into newline-separated
+/// POSIX paths (falling back to the decoded URI if non-`file://`).
+pub fn parse_uri_list_to_paths(mime: &str, data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+
+    if mime == "x-special/gnome-copied-files" {
+        // First line is action ("copy" or "cut").
+        let _ = lines.next();
+    }
+
+    let mut paths = Vec::new();
+    for line in lines {
+        if mime == "text/uri-list" && line.starts_with('#') {
+            continue;
+        }
+        let path = if let Some(rest) = line.strip_prefix("file://localhost/") {
+            format!("/{}", percent_decode(rest))
+        } else if let Some(rest) = line.strip_prefix("file:///") {
+            format!("/{}", percent_decode(rest))
+        } else if let Some(rest) = line.strip_prefix("file://") {
+            percent_decode(rest)
+        } else {
+            line.to_string()
+        };
+        if !path.is_empty() {
+            paths.push(path);
+        }
+    }
+
+    if paths.is_empty() { None } else { Some(paths.join("\n")) }
+}
+
+/// Format local macOS Finder POSIX paths into Reach whitelisted clipboard entries
+/// (`text/plain;charset=utf-8` + `text/uri-list`).
+pub fn format_file_paths_for_reach(paths: &[String]) -> Vec<(String, Vec<u8>)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let plain = paths.join("\n").into_bytes();
+    let mut uri_list = String::new();
+    for p in paths {
+        uri_list.push_str(&path_to_file_uri(p));
+        uri_list.push_str("\r\n");
+    }
+    vec![
+        (clip::TEXT.to_string(), plain),
+        ("text/uri-list".to_string(), uri_list.into_bytes()),
+    ]
+}
+
+/// Pre-filter remote Reach `Entries` into macOS pasteboard writes BEFORE ever
+/// touching `NSPasteboard.clearContents`. Returns an empty `Vec` if no entry
+/// can be represented on macOS, guaranteeing unsupported copies never wipe the
+/// user's Mac clipboard.
+pub fn plan_macos_writes(entries: &[(String, Vec<u8>)]) -> Vec<(WriteUti, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut has_plain_text = false;
+
+    for (mime, data) in entries {
+        if data.is_empty() {
+            continue;
+        }
+        match mime.as_str() {
+            clip::TEXT => {
+                has_plain_text = true;
+                out.push((WriteUti::Utf8PlainText, data.clone()));
+            }
+            "image/png" => out.push((WriteUti::Png, data.clone())),
+            "image/jpeg" => out.push((WriteUti::Jpeg, data.clone())),
+            "text/html" => out.push((WriteUti::Html, data.clone())),
+            _ => {}
+        }
+    }
+
+    if !has_plain_text {
+        for wanted in ["text/uri-list", "x-special/gnome-copied-files"] {
+            if let Some((_, data)) = entries.iter().find(|(m, _)| m == wanted)
+                && let Some(paths) = parse_uri_list_to_paths(wanted, data)
+            {
+                out.push((WriteUti::Utf8PlainText, paths.into_bytes()));
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 type Id = *mut c_void;
@@ -190,6 +347,18 @@ unsafe fn nsstring(cstr: &CStr) -> Result<Id, String> {
     Ok(s)
 }
 
+unsafe fn nsstring_to_rust(ns_str: Id) -> Option<String> {
+    if ns_str.is_null() {
+        return None;
+    }
+    let sel_utf8 = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
+    let cptr = unsafe { msg_send_cstr(ns_str, sel_utf8) };
+    if cptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(cptr) }.to_str().ok().map(str::to_owned)
+}
+
 unsafe fn pasteboard_change_count(pb: Id) -> isize {
     let sel = unsafe { sel_registerName(c"changeCount".as_ptr()) };
     unsafe { msg_send_isize(pb, sel) }
@@ -203,19 +372,13 @@ unsafe fn pasteboard_types(pb: Id) -> Vec<String> {
     }
     let sel_count = unsafe { sel_registerName(c"count".as_ptr()) };
     let sel_obj_at = unsafe { sel_registerName(c"objectAtIndex:".as_ptr()) };
-    let sel_utf8 = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
 
     let count = unsafe { msg_send_usize(arr, sel_count) };
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let ns_str = unsafe { msg_send_id_1_usize(arr, sel_obj_at, i) };
-        if !ns_str.is_null() {
-            let cptr = unsafe { msg_send_cstr(ns_str, sel_utf8) };
-            if !cptr.is_null()
-                && let Ok(s) = unsafe { CStr::from_ptr(cptr) }.to_str()
-            {
-                out.push(s.to_owned());
-            }
+        if let Some(s) = unsafe { nsstring_to_rust(ns_str) } {
+            out.push(s);
         }
     }
     out
@@ -239,6 +402,58 @@ unsafe fn pasteboard_data_for_type(pb: Id, uti: &CStr) -> Result<Option<Vec<u8>>
         return Ok(None);
     }
     Ok(Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()))
+}
+
+/// Extract resolved POSIX paths for all copied Finder files on `NSPasteboard`,
+/// converting macOS `file:///.file/id=...` file-reference URLs via `NSURL.filePathURL`.
+unsafe fn pasteboard_file_paths(pb: Id) -> Result<Vec<String>, String> {
+    let sel_items = unsafe { sel_registerName(c"pasteboardItems".as_ptr()) };
+    let items = unsafe { msg_send_id(pb, sel_items) };
+    if items.is_null() {
+        return Ok(Vec::new());
+    }
+    let sel_count = unsafe { sel_registerName(c"count".as_ptr()) };
+    let sel_obj_at = unsafe { sel_registerName(c"objectAtIndex:".as_ptr()) };
+    let sel_str_for_type = unsafe { sel_registerName(c"stringForType:".as_ptr()) };
+    let ns_file_url_uti = unsafe { nsstring(c"public.file-url")? };
+
+    let nsurl_cls = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+    let sel_url_with_str = unsafe { sel_registerName(c"URLWithString:".as_ptr()) };
+    let sel_file_path_url = unsafe { sel_registerName(c"filePathURL".as_ptr()) };
+    let sel_path = unsafe { sel_registerName(c"path".as_ptr()) };
+
+    let count = unsafe { msg_send_usize(items, sel_count) };
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let item = unsafe { msg_send_id_1_usize(items, sel_obj_at, i) };
+        if item.is_null() {
+            continue;
+        }
+        let ns_url_str = unsafe { msg_send_id_1_id(item, sel_str_for_type, ns_file_url_uti) };
+        if ns_url_str.is_null() {
+            continue;
+        }
+        if !nsurl_cls.is_null() {
+            let url = unsafe { msg_send_id_1_id(nsurl_cls, sel_url_with_str, ns_url_str) };
+            if !url.is_null() {
+                let resolved = unsafe { msg_send_id(url, sel_file_path_url) };
+                let target = if !resolved.is_null() { resolved } else { url };
+                let ns_path = unsafe { msg_send_id(target, sel_path) };
+                if let Some(p) = unsafe { nsstring_to_rust(ns_path) }
+                    && !p.is_empty()
+                {
+                    paths.push(p);
+                    continue;
+                }
+            }
+        }
+        if let Some(raw) = unsafe { nsstring_to_rust(ns_url_str) }
+            && let Some(p) = parse_uri_list_to_paths("text/uri-list", raw.as_bytes())
+        {
+            paths.push(p);
+        }
+    }
+    Ok(paths)
 }
 
 /// Convert raw macOS TIFF image bytes into PNG bytes via `ImageIO`.
@@ -294,8 +509,15 @@ pub fn tiff_to_png(tiff_bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Process-wide lock serializing all AppKit `NSPasteboard.generalPasteboard`
+/// access across threads (`NSPasteboard` is not thread-safe for concurrent
+/// reads/writes from worker threads or parallel test threads).
+/// Lock order: always `MacClipboard::inner` before `PASTEBOARD_LOCK`; never reversed.
+static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+
 /// Probe `NSPasteboard` non-destructively for `reach check`.
 pub fn probe() -> Result<(isize, Vec<String>), String> {
+    let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _pool = AutoreleasePool::push();
     unsafe {
         let pb = general_pasteboard()?;
@@ -307,6 +529,7 @@ pub fn probe() -> Result<(isize, Vec<String>), String> {
 
 /// Read current `NSPasteboard` entries in Reach's whitelisted MIME format.
 pub fn read_entries() -> Result<(isize, Entries), String> {
+    let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _pool = AutoreleasePool::push();
     unsafe {
         let pb = general_pasteboard()?;
@@ -315,10 +538,29 @@ pub fn read_entries() -> Result<(isize, Entries), String> {
         let plan = plan_pasteboard_reads(&types);
         let mut out = Vec::new();
         let mut total = 0usize;
+        let mut have_file_paths = false;
 
         for item in plan {
-            let (mime, bytes) = match item {
+            match item {
+                ReadPlan::FileUrls => {
+                    let paths = pasteboard_file_paths(pb)?;
+                    let formatted = format_file_paths_for_reach(&paths);
+                    if !formatted.is_empty() {
+                        have_file_paths = true;
+                        for (mime, bytes) in formatted {
+                            if total + bytes.len() <= clip::MAX_BYTES {
+                                total += bytes.len();
+                                out.push((mime, bytes));
+                            }
+                        }
+                    }
+                }
                 ReadPlan::TextUtf8 => {
+                    // When Finder copies files, `public.utf8-plain-text` only has bare
+                    // basenames; keep the full resolved paths from FileUrls instead.
+                    if have_file_paths {
+                        continue;
+                    }
                     let b = match pasteboard_data_for_type(pb, c"public.utf8-plain-text")? {
                         Some(b) => b,
                         None => match pasteboard_data_for_type(pb, c"NSStringPboardType")? {
@@ -329,21 +571,31 @@ pub fn read_entries() -> Result<(isize, Entries), String> {
                     if b.is_empty() || std::str::from_utf8(&b).is_err() {
                         continue;
                     }
-                    (clip::TEXT.to_string(), b)
+                    if total + b.len() <= clip::MAX_BYTES {
+                        total += b.len();
+                        out.push((clip::TEXT.to_string(), b));
+                    }
                 }
                 ReadPlan::Html => {
                     let Some(b) = pasteboard_data_for_type(pb, c"public.html")? else { continue };
-                    if b.is_empty() {
-                        continue;
+                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                        total += b.len();
+                        out.push(("text/html".to_string(), b));
                     }
-                    ("text/html".to_string(), b)
                 }
                 ReadPlan::Png => {
                     let Some(b) = pasteboard_data_for_type(pb, c"public.png")? else { continue };
-                    if b.is_empty() {
-                        continue;
+                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                        total += b.len();
+                        out.push(("image/png".to_string(), b));
                     }
-                    ("image/png".to_string(), b)
+                }
+                ReadPlan::Jpeg => {
+                    let Some(b) = pasteboard_data_for_type(pb, c"public.jpeg")? else { continue };
+                    if !b.is_empty() && total + b.len() <= clip::MAX_BYTES {
+                        total += b.len();
+                        out.push(("image/jpeg".to_string(), b));
+                    }
                 }
                 ReadPlan::TiffToPng => {
                     let tiff = match pasteboard_data_for_type(pb, c"public.tiff")? {
@@ -357,30 +609,32 @@ pub fn read_entries() -> Result<(isize, Entries), String> {
                         continue;
                     }
                     let png = tiff_to_png(&tiff)?;
-                    if png.is_empty() {
-                        continue;
+                    if !png.is_empty() && total + png.len() <= clip::MAX_BYTES {
+                        total += png.len();
+                        out.push(("image/png".to_string(), png));
                     }
-                    ("image/png".to_string(), png)
                 }
-            };
-            if total + bytes.len() > clip::MAX_BYTES {
-                continue;
             }
-            total += bytes.len();
-            out.push((mime, bytes));
         }
         Ok((cc, Arc::new(out)))
     }
 }
 
-/// Write Reach `Entries` to `NSPasteboard` and return the updated `changeCount`.
-pub fn write_entries(entries: &Entries) -> Result<isize, String> {
+/// Write Reach `Entries` to `NSPasteboard`.
+///
+/// Pre-filters supported formats BEFORE calling `clearContents`: if no entry
+/// is supported on macOS, returns `Ok(None)` and leaves the user's current Mac
+/// clipboard completely untouched.
+pub fn write_entries(entries: &Entries) -> Result<Option<isize>, String> {
+    let planned = plan_macos_writes(entries);
+    if planned.is_empty() {
+        return Ok(None);
+    }
+
+    let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _pool = AutoreleasePool::push();
     unsafe {
         let pb = general_pasteboard()?;
-        let sel_clear = sel_registerName(c"clearContents".as_ptr());
-        let _ = msg_send_isize(pb, sel_clear);
-
         let ns_data_cls = objc_getClass(c"NSData".as_ptr());
         if ns_data_cls.is_null() {
             return Err("NSData class unavailable".into());
@@ -388,28 +642,33 @@ pub fn write_entries(entries: &Entries) -> Result<isize, String> {
         let sel_with_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
         let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
 
-        let mut wrote_any = false;
-        for (mime, data) in entries.iter() {
-            let uti = match mime.as_str() {
-                clip::TEXT => c"public.utf8-plain-text",
-                "image/png" => c"public.png",
-                "text/html" => c"public.html",
-                _ => continue,
-            };
-            let bytes_ptr = if data.is_empty() { ptr::null() } else { data.as_ptr() as *const c_void };
-            let ns_data = msg_send_id_bytes_len(ns_data_cls, sel_with_bytes, bytes_ptr, data.len());
+        // Prepare NSData + UTI pairs before clearing the pasteboard.
+        let mut prepared = Vec::with_capacity(planned.len());
+        for (uti, data) in &planned {
+            let ns_data = msg_send_id_bytes_len(ns_data_cls, sel_with_bytes, data.as_ptr() as *const c_void, data.len());
             if ns_data.is_null() {
                 continue;
             }
-            let ns_uti = nsstring(uti)?;
+            let ns_uti = nsstring(uti.as_cstr())?;
+            prepared.push((ns_data, ns_uti));
+        }
+        if prepared.is_empty() {
+            return Ok(None);
+        }
+
+        let sel_clear = sel_registerName(c"clearContents".as_ptr());
+        let _ = msg_send_isize(pb, sel_clear);
+
+        let mut wrote_any = false;
+        for (ns_data, ns_uti) in prepared {
             if msg_send_bool_2_id(pb, sel_set_data, ns_data, ns_uti) {
                 wrote_any = true;
             }
         }
         if !wrote_any {
-            return Err("no supported clipboard formats were written to NSPasteboard".into());
+            return Err("NSPasteboard setData:forType: failed for all entries".into());
         }
-        Ok(pasteboard_change_count(pb))
+        Ok(Some(pasteboard_change_count(pb)))
     }
 }
 
@@ -469,9 +728,13 @@ impl MacClipboard {
 
     /// Apply a remote clipboard payload to `NSPasteboard`, recording its `Tag`
     /// and resulting `changeCount` under the lock so it is never echoed back.
+    /// Leaves `NSPasteboard` and local tracking untouched when no entries are
+    /// supported on macOS.
     pub fn apply_remote(&self, tag: Tag, entries: Entries) -> Result<(), String> {
         let mut st = self.inner.lock().unwrap();
-        let new_cc = write_entries(&entries)?;
+        let Some(new_cc) = write_entries(&entries)? else {
+            return Ok(());
+        };
         st.last_change_count = Some(new_cc);
         st.clip_tag = Some(tag.clone());
         st.own = Some((tag, entries));
@@ -493,14 +756,69 @@ mod tests {
     }
 
     #[test]
-    fn pasteboard_plan_skips_finder_file_icons_and_prefers_png() {
+    fn pasteboard_plan_forwards_finder_file_urls_and_skips_icon_tiff() {
         assert_eq!(plan_pasteboard_reads(&["public.png", "public.tiff"]), vec![ReadPlan::Png]);
+        assert_eq!(plan_pasteboard_reads(&["public.jpeg"]), vec![ReadPlan::Jpeg]);
         assert_eq!(plan_pasteboard_reads(&["public.tiff"]), vec![ReadPlan::TiffToPng]);
+        // Finder Cmd+C puts file-url + icon TIFF + basename text -> read FileUrls, skip icon TIFF!
         assert_eq!(
             plan_pasteboard_reads(&["public.file-url", "public.tiff", "public.utf8-plain-text"]),
-            vec![ReadPlan::TextUtf8]
+            vec![ReadPlan::FileUrls, ReadPlan::TextUtf8]
         );
         assert!(plan_pasteboard_reads(&["public.utf8-plain-text", "org.nspasteboard.ConcealedType"]).is_empty());
+    }
+
+    #[test]
+    fn plan_macos_writes_supports_jpeg_and_uri_lists_and_ignores_unsupported_without_wipe() {
+        // Unsupported-only entry returns empty plan -> NSPasteboard is NEVER cleared!
+        let unsupported = vec![("image/svg+xml".to_string(), b"<svg/>".to_vec())];
+        assert!(plan_macos_writes(&unsupported).is_empty());
+
+        // JPEG is written natively as public.jpeg
+        let jpeg = vec![("image/jpeg".to_string(), vec![0xFF, 0xD8, 0xFF])];
+        assert_eq!(plan_macos_writes(&jpeg), vec![(WriteUti::Jpeg, vec![0xFF, 0xD8, 0xFF])]);
+
+        // Linux text/uri-list -> POSIX paths as public.utf8-plain-text
+        let uri_list = vec![(
+            "text/uri-list".to_string(),
+            b"# comment\r\nfile:///home/naeem/My%20File.txt\r\nfile://localhost/tmp/a%23b.png\r\n".to_vec(),
+        )];
+        assert_eq!(
+            plan_macos_writes(&uri_list),
+            vec![(WriteUti::Utf8PlainText, b"/home/naeem/My File.txt\n/tmp/a#b.png".to_vec())]
+        );
+
+        // GNOME copied-files -> skips "copy" header line and extracts POSIX paths
+        let gnome = vec![(
+            "x-special/gnome-copied-files".to_string(),
+            b"copy\nfile:///home/naeem/doc.pdf\n".to_vec(),
+        )];
+        assert_eq!(
+            plan_macos_writes(&gnome),
+            vec![(WriteUti::Utf8PlainText, b"/home/naeem/doc.pdf".to_vec())]
+        );
+    }
+
+    #[test]
+    fn format_file_paths_for_reach_produces_valid_accepted_entries() {
+        let paths = vec!["/Users/naeem/My Doc.txt".to_string(), "/tmp/a#b.png".to_string()];
+        let entries = Arc::new(format_file_paths_for_reach(&paths));
+        assert!(clip::accept(&entries));
+        assert_eq!(entries[0].0, clip::TEXT);
+        assert_eq!(entries[0].1, b"/Users/naeem/My Doc.txt\n/tmp/a#b.png");
+        assert_eq!(entries[1].0, "text/uri-list");
+        assert_eq!(entries[1].1, b"file:///Users/naeem/My%20Doc.txt\r\nfile:///tmp/a%23b.png\r\n");
+    }
+
+    #[test]
+    fn unsupported_remote_copy_does_not_change_live_macos_pasteboard() {
+        let (before_cc, _) = probe().expect("NSPasteboard should be accessible");
+        let cb = MacClipboard::new("mac".into(), 1);
+        let unsupported = Arc::new(vec![("image/svg+xml".to_string(), b"<svg/>".to_vec())]);
+        cb.apply_remote(Tag { origin: "omarchy".into(), seq: 99 }, unsupported)
+            .expect("unsupported copy should return Ok without wiping");
+        let (after_cc, _) = probe().expect("NSPasteboard should be accessible");
+        assert_eq!(before_cc, after_cc, "unsupported remote copy MUST NOT modify NSPasteboard");
     }
 
     #[test]

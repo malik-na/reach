@@ -509,6 +509,51 @@ impl ModifierCaptureState {
         self.caps_lock_seen = false;
     }
 
+    /// Seed modifier state from live `CGEventSourceFlagsState` when capture
+    /// begins so modifiers already held while crossing an edge (e.g. Shift)
+    /// are preserved immediately on the remote peer.
+    pub fn seed_from_flags(&mut self, flags: u64) {
+        self.reset();
+        let has_dev_shift = (flags & (cg_flags::DEV_LSHIFT | cg_flags::DEV_RSHIFT)) != 0;
+        if (flags & cg_flags::DEV_LSHIFT) != 0 || (!has_dev_shift && (flags & cg_flags::SHIFT) != 0) {
+            self.held.insert(evdev::KEY_LEFTSHIFT);
+        }
+        if (flags & cg_flags::DEV_RSHIFT) != 0 {
+            self.held.insert(evdev::KEY_RIGHTSHIFT);
+        }
+
+        let has_dev_ctrl = (flags & (cg_flags::DEV_LCTRL | cg_flags::DEV_RCTRL)) != 0;
+        if (flags & cg_flags::DEV_LCTRL) != 0 || (!has_dev_ctrl && (flags & cg_flags::CONTROL) != 0) {
+            self.held.insert(evdev::KEY_LEFTCTRL);
+        }
+        if (flags & cg_flags::DEV_RCTRL) != 0 {
+            self.held.insert(evdev::KEY_RIGHTCTRL);
+        }
+
+        let has_dev_alt = (flags & (cg_flags::DEV_LALT | cg_flags::DEV_RALT)) != 0;
+        if (flags & cg_flags::DEV_LALT) != 0 || (!has_dev_alt && (flags & cg_flags::ALTERNATE) != 0) {
+            self.held.insert(evdev::KEY_LEFTALT);
+        }
+        if (flags & cg_flags::DEV_RALT) != 0 {
+            self.held.insert(evdev::KEY_RIGHTALT);
+        }
+
+        let has_dev_cmd = (flags & (cg_flags::DEV_LCMD | cg_flags::DEV_RCMD)) != 0;
+        if (flags & cg_flags::DEV_LCMD) != 0 || (!has_dev_cmd && (flags & cg_flags::COMMAND) != 0) {
+            self.held.insert(evdev::KEY_LEFTMETA);
+        }
+        if (flags & cg_flags::DEV_RCMD) != 0 {
+            self.held.insert(evdev::KEY_RIGHTMETA);
+        }
+
+        if (flags & cg_flags::SECONDARY_FN) != 0 {
+            self.held.insert(evdev::KEY_FN);
+        }
+
+        self.caps_lock_on = (flags & cg_flags::ALPHA_SHIFT) != 0;
+        self.caps_lock_seen = true;
+    }
+
     /// Process a macOS `kCGEventFlagsChanged` event, returning the sequence of
     /// `Msg::Key` + `Msg::Modifiers` frames to send to the remote peer.
     pub fn handle_flags_changed(&mut self, cg_keycode: u16, flags: u64) -> (Vec<(u32, bool)>, Msg) {
@@ -683,64 +728,107 @@ pub const fn is_arrow_evdev(code: u32) -> bool {
     matches!(code, evdev::KEY_LEFT | evdev::KEY_RIGHT | evdev::KEY_UP | evdev::KEY_DOWN)
 }
 
-/// Convert captured macOS CoreGraphics scroll wheel fields into a complete
-/// Reach Wayland axis message batch terminated by `Msg::Frame`.
-///
-/// Sign conversion (macOS -> Wayland):
-/// - Vertical (`axis = 0`): macOS `+` = UP, Wayland `+` = DOWN -> negate axis 1.
-/// - Horizontal (`axis = 1`): macOS `+` = LEFT, Wayland `+` = RIGHT -> negate axis 2.
-pub fn encode_macos_scroll(
-    is_continuous: bool,
-    point_axis1: i64,
-    point_axis2: i64,
-    fixed_axis1: f64,
-    fixed_axis2: f64,
-    line_axis1: i64,
-    line_axis2: i64,
-) -> Vec<Msg> {
-    let mut out = Vec::new();
-    if is_continuous {
-        let v_mac = if point_axis1 != 0 { point_axis1 as f32 } else { fixed_axis1 as f32 };
-        let h_mac = if point_axis2 != 0 { point_axis2 as f32 } else { fixed_axis2 as f32 };
-        if v_mac.abs() <= f32::EPSILON && h_mac.abs() <= f32::EPSILON {
-            return out;
-        }
-        out.push(Msg::AxisSource { source: 1 }); // Finger / trackpad smooth pixels
-        if v_mac.abs() > f32::EPSILON {
-            out.push(Msg::Axis { axis: 0, value: -v_mac });
-        }
-        if h_mac.abs() > f32::EPSILON {
-            out.push(Msg::Axis { axis: 1, value: -h_mac });
-        }
-        out.push(Msg::Frame);
-    } else {
-        let v_lines = if fixed_axis1.abs() > f64::EPSILON { fixed_axis1 } else { line_axis1 as f64 };
-        let h_lines = if fixed_axis2.abs() > f64::EPSILON { fixed_axis2 } else { line_axis2 as f64 };
-        if v_lines.abs() <= f64::EPSILON && h_lines.abs() <= f64::EPSILON {
-            return out;
-        }
-        out.push(Msg::AxisSource { source: 0 }); // Discrete wheel
-        if v_lines.abs() > f64::EPSILON {
-            let v120 = (-v_lines * 120.0).round() as i32;
-            if v120 != 0 {
-                out.push(Msg::AxisValue120 { axis: 0, value120: v120 });
-                out.push(Msg::Axis { axis: 0, value: (v120 as f32 / 120.0) * 15.0 });
-            }
-        }
-        if h_lines.abs() > f64::EPSILON {
-            let h120 = (-h_lines * 120.0).round() as i32;
-            if h120 != 0 {
-                out.push(Msg::AxisValue120 { axis: 1, value120: h120 });
-                out.push(Msg::Axis { axis: 1, value: (h120 as f32 / 120.0) * 15.0 });
-            }
-        }
-        if out.len() > 1 {
-            out.push(Msg::Frame);
-        } else {
-            out.clear();
-        }
+/// Tracks active continuous scroll gesture axes on macOS so `Msg::AxisStop`
+/// + `Msg::Frame` are emitted cleanly when the finger lifts or momentum ends.
+#[derive(Debug, Default, Clone)]
+pub struct ScrollGestureTracker {
+    active_axes: [bool; 2],
+}
+
+impl ScrollGestureTracker {
+    pub fn new() -> Self {
+        Self::default()
     }
-    out
+
+    pub fn reset(&mut self) {
+        self.active_axes = [false; 2];
+    }
+
+    /// Convert captured macOS CoreGraphics scroll wheel fields (including
+    /// gesture/momentum phases) into a complete Reach Wayland axis batch
+    /// terminated by `Msg::Frame`.
+    ///
+    /// Sign conversion (macOS -> Wayland):
+    /// - Vertical (`axis = 0`): macOS `+` = UP, Wayland `+` = DOWN -> negate axis 1.
+    /// - Horizontal (`axis = 1`): macOS `+` = LEFT, Wayland `+` = RIGHT -> negate axis 2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        is_continuous: bool,
+        point_axis1: i64,
+        point_axis2: i64,
+        fixed_axis1: f64,
+        fixed_axis2: f64,
+        line_axis1: i64,
+        line_axis2: i64,
+        scroll_phase: i64,
+        momentum_phase: i64,
+    ) -> Vec<Msg> {
+        let mut out = Vec::new();
+        if is_continuous {
+            let v_mac = if point_axis1 != 0 { point_axis1 as f32 } else { fixed_axis1 as f32 };
+            let h_mac = if point_axis2 != 0 { point_axis2 as f32 } else { fixed_axis2 as f32 };
+            let has_v = v_mac.abs() > f32::EPSILON;
+            let has_h = h_mac.abs() > f32::EPSILON;
+
+            if has_v || has_h {
+                out.push(Msg::AxisSource { source: 1 }); // Finger / trackpad smooth pixels
+                if has_v {
+                    self.active_axes[0] = true;
+                    out.push(Msg::Axis { axis: 0, value: -v_mac });
+                }
+                if has_h {
+                    self.active_axes[1] = true;
+                    out.push(Msg::Axis { axis: 1, value: -h_mac });
+                }
+            }
+
+            // Emit AxisStop when touch gesture ends (without active momentum) or momentum ends.
+            let gesture_ended = ((scroll_phase == crate::macos::ffi::kCGScrollPhaseEnded
+                || scroll_phase == crate::macos::ffi::kCGScrollPhaseCancelled)
+                && momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseNone)
+                || momentum_phase == crate::macos::ffi::kCGMomentumScrollPhaseEnd;
+            if gesture_ended {
+                for axis in 0..2u32 {
+                    if self.active_axes[axis as usize] {
+                        self.active_axes[axis as usize] = false;
+                        out.push(Msg::AxisStop { axis });
+                    }
+                }
+            }
+
+            if !out.is_empty() {
+                out.push(Msg::Frame);
+            }
+        } else {
+            let v_lines = if fixed_axis1.abs() > f64::EPSILON { fixed_axis1 } else { line_axis1 as f64 };
+            let h_lines = if fixed_axis2.abs() > f64::EPSILON { fixed_axis2 } else { line_axis2 as f64 };
+            if v_lines.abs() <= f64::EPSILON && h_lines.abs() <= f64::EPSILON {
+                return out;
+            }
+            out.push(Msg::AxisSource { source: 0 }); // Discrete wheel
+            if v_lines.abs() > f64::EPSILON {
+                let v120 = (-v_lines * 120.0).round() as i32;
+                if v120 != 0 {
+                    out.push(Msg::AxisValue120 { axis: 0, value120: v120 });
+                    out.push(Msg::Axis { axis: 0, value: (v120 as f32 / 120.0) * 15.0 });
+                }
+            }
+            if h_lines.abs() > f64::EPSILON {
+                let h120 = (-h_lines * 120.0).round() as i32;
+                if h120 != 0 {
+                    out.push(Msg::AxisValue120 { axis: 1, value120: h120 });
+                    out.push(Msg::Axis { axis: 1, value: (h120 as f32 / 120.0) * 15.0 });
+                }
+            }
+            if out.len() > 1 {
+                out.push(Msg::Frame);
+            } else {
+                out.clear();
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -813,10 +901,12 @@ mod tests {
     }
 
     #[test]
-    fn scroll_encoding_negates_both_axes_and_terminates_with_frame() {
-        // Trackpad: macOS +10 vertical (UP), +5 horizontal (LEFT)
+    fn scroll_encoding_negates_both_axes_and_emits_axis_stop_on_gesture_end() {
+        let mut tracker = ScrollGestureTracker::new();
+
+        // Trackpad: macOS +10 vertical (UP), +5 horizontal (LEFT), phase=Changed(2)
         // -> Wayland axis 0 = -10.0 (UP), axis 1 = -5.0 (LEFT)
-        let msgs = encode_macos_scroll(true, 10, 5, 0.0, 0.0, 0, 0);
+        let msgs = tracker.encode(true, 10, 5, 0.0, 0.0, 0, 0, 2, 0);
         assert_eq!(
             msgs,
             vec![
@@ -827,8 +917,24 @@ mod tests {
             ]
         );
 
+        // Finger lift: 0 delta, scroll_phase=Ended(4), momentum_phase=None(0) -> AxisStop(0), AxisStop(1), Frame
+        let stop = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 4, 0);
+        assert_eq!(
+            stop,
+            vec![Msg::AxisStop { axis: 0 }, Msg::AxisStop { axis: 1 }, Msg::Frame]
+        );
+
+        // Momentum phase: vertical scroll then MomentumEnd(3) -> AxisStop(0), Frame
+        let mom = tracker.encode(true, -6, 0, 0.0, 0.0, 0, 0, 0, 2);
+        assert_eq!(
+            mom,
+            vec![Msg::AxisSource { source: 1 }, Msg::Axis { axis: 0, value: 6.0 }, Msg::Frame]
+        );
+        let mom_end = tracker.encode(true, 0, 0, 0.0, 0.0, 0, 0, 0, 3);
+        assert_eq!(mom_end, vec![Msg::AxisStop { axis: 0 }, Msg::Frame]);
+
         // Mouse wheel: macOS -1 line (DOWN) -> Wayland value120 = +120, Axis = +15.0
-        let msgs = encode_macos_scroll(false, 0, 0, 0.0, 0.0, -1, 0);
+        let msgs = tracker.encode(false, 0, 0, 0.0, 0.0, -1, 0, 0, 0);
         assert_eq!(
             msgs,
             vec![
@@ -838,6 +944,21 @@ mod tests {
                 Msg::Frame,
             ]
         );
+    }
+
+    #[test]
+    fn seed_from_flags_preserves_held_shift_and_caps_lock_on_crossing() {
+        let mut m = ModifierCaptureState::new();
+        m.seed_from_flags(cg_flags::SHIFT | cg_flags::DEV_LSHIFT | cg_flags::ALPHA_SHIFT);
+        assert_eq!(
+            m.xkb_modifiers_msg(),
+            Msg::Modifiers { depressed: xkb::SHIFT, latched: 0, locked: xkb::LOCK, group: 0 }
+        );
+
+        // Releasing Shift after crossing properly clears depressed back to 0!
+        let (evs, mods) = m.handle_flags_changed(mac_vk::KVK_SHIFT, cg_flags::ALPHA_SHIFT);
+        assert_eq!(evs, vec![(evdev::KEY_LEFTSHIFT, false)]);
+        assert_eq!(mods, Msg::Modifiers { depressed: 0, latched: 0, locked: xkb::LOCK, group: 0 });
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub const kCGEventTapOptionDefault: CGEventTapOptions = 0;
 
 // CGEventSourceStateID
 pub const kCGEventSourceStatePrivate: CGEventSourceStateID = -1;
+pub const kCGEventSourceStateCombinedSessionState: CGEventSourceStateID = 0;
 
 // CGMouseButton
 pub const kCGMouseButtonLeft: CGMouseButton = 0;
@@ -98,6 +99,14 @@ pub const kCGScrollWheelEventFixedPtDeltaAxis1: CGEventField = 93;
 pub const kCGScrollWheelEventFixedPtDeltaAxis2: CGEventField = 94;
 pub const kCGScrollWheelEventPointDeltaAxis1: CGEventField = 96;
 pub const kCGScrollWheelEventPointDeltaAxis2: CGEventField = 97;
+pub const kCGScrollWheelEventScrollPhase: CGEventField = 99;
+pub const kCGScrollWheelEventMomentumPhase: CGEventField = 123;
+
+// CGScrollPhase / CGMomentumScrollPhase
+pub const kCGScrollPhaseEnded: i64 = 4;
+pub const kCGScrollPhaseCancelled: i64 = 8;
+pub const kCGMomentumScrollPhaseNone: i64 = 0;
+pub const kCGMomentumScrollPhaseEnd: i64 = 3;
 
 #[inline]
 pub const fn cg_event_mask_bit(event_type: CGEventType) -> CGEventMask {
@@ -206,6 +215,8 @@ unsafe extern "C" {
     pub fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
 
     pub fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
+    pub fn CGEventSourceFlagsState(state_id: CGEventSourceStateID) -> CGEventFlags;
+    pub fn CGEventSourceButtonState(state_id: CGEventSourceStateID, button: CGMouseButton) -> bool;
 
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;

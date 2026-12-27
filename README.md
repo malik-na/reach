@@ -15,7 +15,23 @@ reach arrange laptop desktop
 
 ### macOS (Apple Silicon)
 
-Install `Reach.app` (via Homebrew Cask or `.dmg`) or build from source with `cargo build --release`.
+Install Reach using one of these methods:
+
+- **Homebrew Cask** (recommended — installs `/Applications/Reach.app` and adds `reach` to `PATH` automatically):
+  ```sh
+  brew install omacom/mac/reach
+  ```
+- **Direct `.dmg` download**: drag `Reach.app` into `/Applications`, then either invoke `/Applications/Reach.app/Contents/MacOS/reach` directly or symlink it onto your `PATH`:
+  ```sh
+  sudo ln -sf /Applications/Reach.app/Contents/MacOS/reach /usr/local/bin/reach
+  ```
+- **From source**: install into `~/.cargo/bin` (on `PATH`) with `cargo install --path .`, or build locally with `cargo build --release` and run `./target/release/reach`.
+
+> **Gatekeeper note**: Ad-hoc / unnotarized `.dmg` builds (before Apple Developer ID signing and notarization secrets are configured on releases) are quarantined by macOS Gatekeeper on download. Clear the quarantine attribute once before first launch:
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/Reach.app
+> ```
+> Signed and notarized releases launch directly under default Gatekeeper settings.
 
 1. **Join your Omarchy machine's Circle** (no macOS Remote Login / `sshd` needed):
    ```sh

@@ -50,7 +50,11 @@ fi
 
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
   echo "==> Submitting ${DMG_PATH} for Apple notarization (profile=${NOTARY_PROFILE})"
-  xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  NOTARY_ARGS=(submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait)
+  if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+    NOTARY_ARGS+=(--keychain "${SIGNING_KEYCHAIN}")
+  fi
+  xcrun notarytool "${NOTARY_ARGS[@]}"
   xcrun stapler staple "${DMG_PATH}"
 fi
 
