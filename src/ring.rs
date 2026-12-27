@@ -1238,25 +1238,56 @@ mod tests {
     fn accept_remote_command_finds_reach_on_non_interactive_ssh_path() {
         let dir = std::env::temp_dir().join(format!("reach-ssh-path-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let override_bin = dir.join("override");
         let cargo_bin = dir.join(".cargo/bin");
+        std::fs::create_dir_all(&override_bin).unwrap();
         std::fs::create_dir_all(&cargo_bin).unwrap();
-        let fake_reach = cargo_bin.join("reach");
-        std::fs::write(&fake_reach, "#!/bin/sh\nprintf '%s' \"$*\"\n").unwrap();
-        std::fs::set_permissions(&fake_reach, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_script = "#!/bin/sh\nprintf '%s|%s' \"$PATH\" \"$*\"\n";
+        let override_reach = override_bin.join("reach");
+        std::fs::write(&override_reach, stub_script).unwrap();
+        std::fs::set_permissions(&override_reach, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_name = format!("reach-test-stub-{}", std::process::id());
+        let cargo_stub = cargo_bin.join(&stub_name);
+        std::fs::write(&cargo_stub, stub_script).unwrap();
+        std::fs::set_permissions(&cargo_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_extra_path = format!(
+            "/opt/homebrew/bin:/usr/local/bin:{}:/Applications/Reach.app/Contents/MacOS",
+            cargo_bin.display()
+        );
 
         for (cmd, expected) in [(ACCEPT_CMD, "accept"), (ACCEPT_CHECK_CMD, "accept --check")] {
-            assert!(cmd.contains("/opt/homebrew/bin"));
-            assert!(cmd.contains("/usr/local/bin"));
-            assert!(cmd.contains("$HOME/.cargo/bin"));
-            assert!(cmd.contains("/Applications/Reach.app/Contents/MacOS"));
+            // Non-empty PATH: unmodified command prepends existing PATH (so our temp override
+            // wins ahead of any system/Homebrew install) and appends all macOS install dirs.
             let out = Command::new("/bin/sh")
                 .args(["-c", cmd])
+                .env("HOME", &dir)
+                .env("PATH", &override_bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{}:{expected_extra_path}|{expected}", override_bin.display())
+            );
+
+            // Empty PATH: uses a unique stub binary name so an installed Homebrew or /usr/local/bin
+            // `reach` can never shadow it, and verifies `${PATH:+$PATH:}` omits a leading `:`.
+            let stub_cmd = cmd.replacen("exec reach ", &format!("exec {stub_name} "), 1);
+            assert_ne!(stub_cmd, cmd);
+            let out = Command::new("/bin/sh")
+                .args(["-c", &stub_cmd])
                 .env("HOME", &dir)
                 .env("PATH", "")
                 .output()
                 .unwrap();
             assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{expected_extra_path}|{expected}")
+            );
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
