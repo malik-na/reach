@@ -123,12 +123,15 @@ impl Net {
     }
 
     /// Send a clipboard. A big one goes over a connection of its own, because everything
-    /// on this one waits its turn, and input can't.
+    /// on this one waits its turn, and input can't. If opening a dedicated SSH tunnel fails
+    /// (for example, when a macOS peer has Remote Login / sshd turned off), fall back to
+    /// the existing bidirectional session connection so large clipboards still get through.
     pub fn send_clipboard(&self, to: &str, clipboard: Msg, size: usize) {
         if size <= crate::clip::SMALL {
             self.send(to, clipboard);
             return;
         }
+        let net = self.clone();
         let (inner, to) = (self.inner.clone(), to.to_string());
         thread::spawn(move || {
             let sent = dial(&inner, &to, true).and_then(|mut stream| {
@@ -137,7 +140,10 @@ impl Net {
                 stream.shutdown(Shutdown::Write)
             });
             if let Err(e) = sent {
-                info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+                debug!("dedicated clipboard channel to {} failed ({e}); falling back to session link", inner.name(&to));
+                if !net.send(&to, clipboard) {
+                    info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+                }
             }
         });
     }
@@ -178,7 +184,7 @@ fn dial_loop(inner: Arc<Inner>, woken: Receiver<()>) {
                 continue;
             }
             let since = *unconnected_since.entry(peer.clone()).or_insert(now);
-            if me > peer && now.duration_since(since) < HEAD_START {
+            if me > peer && now.duration_since(since) < inner.carrier.head_start() {
                 continue;
             }
             let retry_every = inner.carrier.retry_every();
@@ -523,6 +529,61 @@ mod tests {
         wait_for(&rx, |e| matches!(e, Event::PeerUp(_)));
         assert!((0..1_000_000).any(|_| !net.send("key-laptop", Msg::Frame)), "the queue keeps growing");
         wait_for(&rx, |e| matches!(e, Event::PeerDown(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_clipboard_falls_back_to_session_link_when_peer_does_not_accept_inbound() {
+        struct UnreachableDial {
+            dir: PathBuf,
+            me: &'static str,
+            others: &'static [&'static str],
+        }
+        impl Carrier for UnreachableDial {
+            fn ring(&self) -> Option<Ring> {
+                ring(self.me, self.others)
+            }
+            fn listen(&self) -> io::Result<UnixListener> {
+                UnixListener::bind(self.dir.join(self.me))
+            }
+            fn connect(&self, _machine: &str) -> io::Result<Tunnel> {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "sshd disabled"))
+            }
+            fn retry_every(&self) -> Duration {
+                Duration::from_secs(60)
+            }
+        }
+
+        let dir = dir("clip-fallback");
+        let (tx_a, rx_a) = events::channel().unwrap();
+        let config_a = Config::new(
+            Arrangement::new(vec!["key-a".into(), "key-b".into()]),
+            ring("a", &["b"]),
+        );
+        let a = Net::start(
+            config_a,
+            tx_a,
+            UnreachableDial { dir: dir.clone(), me: "a", others: &["b"] },
+        )
+        .unwrap();
+
+        // Peer b dials into a (like macOS with sshd off dialing into Omarchy).
+        let (_b, rx_b) = start(&dir, "b", &["a"], &["a", "b"]);
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+
+        // a sends a >64 KiB clipboard to b; dedicated dial fails (sshd off), so it falls
+        // back seamlessly to the existing bidirectional session link.
+        let payload = vec![0x89u8; crate::clip::SMALL + 4096];
+        let entries = crate::proto::Entries::new(vec![("image/png".to_string(), payload)]);
+        a.send_clipboard(
+            "key-b",
+            Msg::Clipboard { origin: "a".into(), seq: 7, entries: entries.clone() },
+            crate::clip::SMALL + 4096,
+        );
+
+        let got = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Clipboard { .. })));
+        assert!(matches!(got, Event::Net(from, Msg::Clipboard { seq: 7, entries: e, .. }) if from == "key-a" && e == entries));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
